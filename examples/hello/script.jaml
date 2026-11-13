@@ -1,0 +1,99 @@
+config:
+  port: 47631
+  site: "http://localhost:${{ config.port }}"
+
+setup:
+  - cmd: "python3 -u -m http.server ${{ config.port }} --directory site"
+    serve: true
+    ready: "Serving HTTP"
+
+voices:
+  narrator: {provider: elevenlabs, model: eleven_v4, id: "your-voice-id", default: true}
+
+sounds:
+  music:
+    description: "calm, warm acoustic guitar, slow, no drums"
+    duration: 12s
+    loop: true
+  chime:
+    description: "one short bright chime"
+    duration: 1s
+  click:
+    description: "one soft mouse click"
+    duration: 500ms
+
+templates:
+  slide:
+    jsx: mfs/slide.tsx
+    args:
+      title: string
+      subtitle: string?
+    states: [title, detail]
+  callout:
+    jsx: mfs/callout.tsx
+    args:
+      text: string
+  window:
+    jsx: mfs/window.tsx
+    args:
+      title: string?
+
+moviefilm:
+  output: out/film.mp4
+  size: {width: 1280, height: 720}
+  fps: 30
+  captions: {burn: true, file: true}
+  screens:
+    - template:
+        name: slide
+        args: {title: moviefilm}
+        background: {sound: music, volume: 0.25, fade: {in: 500ms}}
+        steps:
+          - say: "This film was made from a script."
+            state: title
+          - say: "Every word you hear is written in one file."
+            args: {subtitle: "one file in, one film out"}
+            state: detail
+            linger: 1s
+
+    - browser:
+        start: ${config.site + "/index.html"}
+        frame:
+          template: {name: window, args: {title: A small page}}
+          selector: "#viewport"
+        ready: "#name"
+        background: {sound: music, volume: 0.25}
+        steps:
+          - say: "Here is a small page, set into a frame."
+          - say: "The pointer finds the field, and the script types a name into it."
+            actions:
+              - pointer: {visible: true, selector: "#name"}
+              - emit: {event: click, selector: "#name"}
+                sound: click:0.6
+              - emit: {event: type, text: "Borat"}
+          - say: "Then it presses the button and waits for the page to answer."
+            actions:
+              - pointer: {visible: true, selector: "#greet"}
+              - emit: {event: click, selector: "#greet"}
+                sound: click:0.6
+              - wait: {duration: 300ms, ready: "#greeting"}
+              - pointer: {visible: false}
+          - inlay:
+              selector: "#greeting"
+              size: {width: 380, height: 84}
+              position:
+                popover: {side: below}
+              template:
+                name: callout
+                args: {text: The page answered}
+                steps:
+                  - say: "<chime:0.5> An inlay can point at what just happened."
+                    linger: 1s
+
+    - template:
+        name: slide
+        args: {title: Very nice}
+        background: {sound: music, volume: 0.25, fade: {out: 1500ms}}
+        steps:
+          - say: "That is all <chime:0.5:wait> for now."
+            linger: 1s

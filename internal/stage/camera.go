@@ -1,0 +1,161 @@
+package stage
+
+import (
+	"context"
+	"encoding/base64"
+	"sync"
+	"time"
+
+	"github.com/gleno/fault"
+
+	"github.com/gleno/moviefilm/internal/film"
+)
+
+const filmedQuality = 100
+
+type _FrameClock struct {
+	frameRate film.FrameRate
+	started   time.Time
+
+	lock    sync.Mutex
+	frames  int
+	stepped chan struct{}
+}
+
+func newFrameClock(frameRate film.FrameRate) *_FrameClock {
+	return &_FrameClock{frameRate: frameRate, started: time.Now(), stepped: make(chan struct{})}
+}
+
+func (clock *_FrameClock) Now() time.Time {
+	return clock.started.Add(clock.length())
+}
+
+func (clock *_FrameClock) length() time.Duration {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	return clock.frameRate.LengthOf(clock.frames)
+}
+
+func (clock *_FrameClock) SleepUntil(ctx context.Context, at time.Time) error {
+	for {
+		clock.lock.Lock()
+		now, stepped := clock.started.Add(clock.frameRate.LengthOf(clock.frames)), clock.stepped
+		clock.lock.Unlock()
+		if !at.After(now) {
+			return nil
+		}
+		select {
+		case <-stepped:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (clock *_FrameClock) step() {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	clock.frames++
+	close(clock.stepped)
+	clock.stepped = make(chan struct{})
+}
+
+type _Camera struct {
+	stage    *Stage
+	picture  film.Picture
+	clock    *_FrameClock
+	lastShot []byte
+	cut      chan struct{}
+	filmed   chan error
+	end      func() (time.Duration, error)
+}
+
+func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, fail context.CancelCauseFunc) (*_Camera, error) {
+	camera := &_Camera{stage: stage, picture: picture, clock: clock, cut: make(chan struct{}), filmed: make(chan error, 1)}
+	camera.end = sync.OnceValues(camera.stop)
+	if err := stage.holdPageClocks(); err != nil {
+		return nil, err
+	}
+	if err := camera.open(); err != nil {
+		return nil, fault.Coalesce(err, stage.letPageClocksLive())
+	}
+	go func() {
+		err := camera.film()
+		if err != nil {
+			fail(err)
+		}
+		camera.filmed <- err
+	}()
+	return camera, nil
+}
+
+func (camera *_Camera) open() error {
+	if err := camera.takeFrame(); err != nil {
+		return err
+	}
+	return camera.stage.liftCurtain()
+}
+
+func (camera *_Camera) film() error {
+	frameRate := camera.clock.frameRate
+	for frame := 1; ; frame++ {
+		due := time.Now().Add(frameRate.LengthOf(1))
+		if err := camera.stage.stepPageClocks(frameRate.LengthOf(frame)-frameRate.LengthOf(frame-1), camera.cut); err != nil {
+			return err
+		}
+		camera.clock.step()
+		if !camera.awaits(due) {
+			return nil
+		}
+		if err := camera.takeFrame(); err != nil {
+			return err
+		}
+	}
+}
+
+func (camera *_Camera) takeFrame() error {
+	shot, err := camera.stage.shootFrame()
+	if err != nil {
+		return err
+	}
+	camera.lastShot = shot
+	return camera.picture.WriteFrame(film.Frame{Jpeg: shot, At: camera.clock.length()})
+}
+
+func (camera *_Camera) awaits(due time.Time) bool {
+	select {
+	case <-camera.cut:
+		return false
+	default:
+	}
+	timer := time.NewTimer(time.Until(due))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-camera.cut:
+		return false
+	}
+}
+
+func (camera *_Camera) stop() (time.Duration, error) {
+	close(camera.cut)
+	filmErr := <-camera.filmed
+	length := camera.clock.length()
+	lastErr := camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+	return length, fault.Coalesce(filmErr, lastErr, camera.stage.letPageClocksLive())
+}
+
+func (stage *Stage) shootFrame() ([]byte, error) {
+	answer, err := stage.devtools.Send("Page.captureScreenshot", map[string]any{"format": "jpeg", "quality": filmedQuality})
+	if err != nil {
+		return nil, fault.Wrap(err, "stage: taking a frame")
+	}
+	fields, _ := answer.(map[string]any)
+	written, _ := fields["data"].(string)
+	shot, err := base64.StdEncoding.DecodeString(written)
+	if err != nil || len(shot) == 0 {
+		return nil, fault.Wrapf(err, "stage: taking a frame: the browser answered %d bytes", len(shot))
+	}
+	return shot, nil
+}

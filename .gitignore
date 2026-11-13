@@ -1,0 +1,5 @@
+out/
+.moviefilm/
+node_modules/
+*.mp4
+*.webm
