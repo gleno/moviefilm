@@ -175,6 +175,7 @@ func (performance *_Performance) setScene() error {
 		return err
 	}
 
+	previousLayers, previousBrowserLayerName := stage.snapshotLayerState()
 	nextLayers := map[string]*_LayerState{}
 	keepDomNames := []string{}
 
@@ -210,7 +211,7 @@ func (performance *_Performance) setScene() error {
 			isOverlay: true,
 			at:        overlay.At,
 		}
-		if existing := stage.liveLayers[overlay.Name]; existing != nil && existing.isOverlay && existing.template == templateName && !sceneOverridesPointer {
+		if existing := previousLayers[overlay.Name]; existing != nil && existing.isOverlay && existing.template == templateName && !sceneOverridesPointer {
 			state.mounted = existing.mounted
 			if existing.mounted {
 				keepDomNames = append(keepDomNames, overlay.Name)
@@ -227,8 +228,8 @@ func (performance *_Performance) setScene() error {
 		layer := scene.Layers[index]
 		zIndex := 10 + index
 		if layer.Keep != "" {
-			if existing := stage.liveLayers[layer.Keep]; existing != nil {
-				copied := stage.cloneLayerState(layer.Keep)
+			if existing := previousLayers[layer.Keep]; existing != nil {
+				copied := cloneLayer(existing)
 				copied.zIndex = zIndex
 				copied.isOverlay = false
 				if len(layer.Arguments) > 0 {
@@ -281,7 +282,7 @@ func (performance *_Performance) setScene() error {
 				nextLayers[layer.Keep] = state
 				continue
 			}
-			if layer.Keep == stage.browserLayerName || (scene.BrowserLayer() == nil && layer.Browser == nil && layer.Template == "") {
+			if layer.Keep == previousBrowserLayerName || (scene.BrowserLayer() == nil && layer.Browser == nil && layer.Template == "") {
 				copyLayer := layer
 				browserLayer = &copyLayer
 				browserZ = zIndex
@@ -315,39 +316,32 @@ func (performance *_Performance) setScene() error {
 	if _, err := stage.call("clearLayers", keepDomNames); err != nil {
 		return err
 	}
-	stage.liveLayers = nextLayers
+	stage.replaceLiveLayers(nextLayers)
 
 	for _, layer := range scene.Layers {
 		name := layer.LayerName()
 		if browserLayer != nil && browserLayer.LayerName() == name {
 			continue
 		}
-		state := stage.liveLayers[name]
+		state := nextLayers[name]
 		if state == nil || !state.visible {
 			continue
 		}
-		if err := performance.mountVisibleLayer(state); err != nil {
+		if err := performance.mountVisibleLayer(*state); err != nil {
 			return err
 		}
 	}
 
 	if browserLayer == nil {
-		stage.browserLayerName = ""
-		stage.browserIn = ""
+		stage.clearBrowserState()
 		if _, err := stage.call("hideApp"); err != nil {
 			return err
 		}
 	} else {
-		stage.browserLayerName = browserLayer.LayerName()
-		if browserLayer.Keep == "" {
-			stage.browserIn = ""
-		}
-		if browserLayer.In != nil {
-			stage.browserIn = *browserLayer.In
-		}
+		browserIn := stage.setBrowserState(browserLayer.LayerName(), browserLayer.Keep != "", browserLayer.In)
 		frameLayer, frameSelector := "", ""
-		if stage.browserIn != "" {
-			frameLayer, frameSelector, _ = script.SplitTarget(stage.browserIn)
+		if browserIn != "" {
+			frameLayer, frameSelector, _ = script.SplitTarget(browserIn)
 		}
 		if _, err := stage.call("placeApp", frameLayer, frameSelector, browserZ); err != nil {
 			return err
@@ -369,11 +363,11 @@ func (performance *_Performance) setScene() error {
 		}
 	}
 
-	for _, state := range stage.liveLayers {
+	for _, state := range nextLayers {
 		if !state.isOverlay || !state.visible {
 			continue
 		}
-		if err := performance.mountVisibleLayer(state); err != nil {
+		if err := performance.mountVisibleLayer(*state); err != nil {
 			return err
 		}
 	}
@@ -382,7 +376,7 @@ func (performance *_Performance) setScene() error {
 	return fault.Coalesce(err, stage.takePageError())
 }
 
-func (performance *_Performance) mountVisibleLayer(state *_LayerState) error {
+func (performance *_Performance) mountVisibleLayer(state _LayerState) error {
 	var box any
 	if state.place != nil {
 		placed, err := performance.hands.resolvePlace(*state.place, state.name)
@@ -404,7 +398,7 @@ func (performance *_Performance) mountVisibleLayer(state *_LayerState) error {
 	}
 	_, err := performance.hands.stage.call("mountLayer", state.name, state.template, shown, box, state.zIndex)
 	if err == nil {
-		state.mounted = true
+		performance.hands.stage.markLayerMounted(state.name)
 	}
 	return err
 }
@@ -513,6 +507,9 @@ func (performance *_Performance) runStepPlay(stepPlay film.StepPlay, pace script
 }
 
 func (performance *_Performance) runBranches(branches []script.Branch, pace script.Pace) error {
+	if len(branches) == 0 {
+		return nil
+	}
 	if len(branches) == 1 {
 		for _, step := range branches[0].Steps {
 			if err := performance.runSingleStep(step, pace); err != nil {
@@ -523,19 +520,30 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 	}
 	ctx, cancel := context.WithCancel(performance.hands.ctx)
 	defer cancel()
+	moments := make(chan film.Moment, max(len(branches)*4, 16))
+	childTell := func(moment film.Moment) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case moments <- moment:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	var waitGroup sync.WaitGroup
 	var lock sync.Mutex
 	var firstErr error
 	for _, branch := range branches {
-		branch := branch
 		waitGroup.Add(1)
-		go func() {
+		go func(branch script.Branch) {
 			defer waitGroup.Done()
 			childHands := performance.hands
 			childHands.ctx = ctx
-			childPerf := &_Performance{hands: childHands, scenePlay: performance.scenePlay, tell: performance.tell}
+			childPerformance := &_Performance{hands: childHands, scenePlay: performance.scenePlay, tell: childTell}
 			for _, step := range branch.Steps {
-				if err := childPerf.runSingleStep(step, pace); err != nil {
+				if err := childPerformance.runSingleStep(step, pace); err != nil {
 					lock.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -545,9 +553,25 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 					return
 				}
 			}
-		}()
+		}(branch)
 	}
-	waitGroup.Wait()
+	go func() {
+		waitGroup.Wait()
+		close(moments)
+	}()
+	var tellErr error
+	for moment := range moments {
+		if tellErr != nil {
+			continue
+		}
+		if err := performance.tell(moment); err != nil {
+			tellErr = err
+			cancel()
+		}
+	}
+	if tellErr != nil {
+		return tellErr
+	}
 	return firstErr
 }
 

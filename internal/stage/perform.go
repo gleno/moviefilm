@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"maps"
 	"strings"
 	"time"
 
@@ -41,35 +40,9 @@ func clockOf(ctx context.Context) film.PlayClock {
 }
 
 func (hands _Hands) UpdateLayer(update script.LayerUpdate, over time.Duration) error {
-	state := hands.stage.liveLayers[update.Name]
-	if state == nil {
-		if update.Name == script.BuiltinPointer {
-			state = &_LayerState{
-				name:      script.BuiltinPointer,
-				template:  builtinPointer,
-				arguments: map[string]any{},
-				zIndex:    1500,
-				isOverlay: true,
-			}
-			hands.stage.liveLayers[update.Name] = state
-		} else {
-			return fault.Errorf("stage: no layer named %q", update.Name)
-		}
-	}
-	if len(update.Arguments) > 0 {
-		if state.arguments == nil {
-			state.arguments = map[string]any{}
-		}
-		maps.Copy(state.arguments, update.Arguments)
-	}
-	if update.State != "" {
-		state.state = update.State
-	}
-	if update.Show != nil {
-		state.visible = *update.Show
-	}
-	if update.At != "" {
-		state.at = update.At
+	state, err := hands.stage.applyLayerUpdate(update)
+	if err != nil {
+		return err
 	}
 	if !state.visible {
 		_, err := hands.stage.call("hideLayer", state.name)
@@ -97,10 +70,11 @@ func (hands _Hands) UpdateLayer(update script.LayerUpdate, over time.Duration) e
 	if over > 0 {
 		shown["over"] = over.Milliseconds()
 	}
-	var err error
 	if !state.mounted {
 		_, err = hands.stage.call("mountLayer", state.name, state.template, shown, containerBox, state.zIndex)
-		state.mounted = err == nil
+		if err == nil {
+			hands.stage.markLayerMounted(state.name)
+		}
 	} else {
 		_, err = hands.stage.call("updateLayer", state.name, shown, containerBox)
 	}
@@ -133,7 +107,7 @@ func (hands _Hands) findTargetBox(target string, forLayer string) (_Box, error) 
 	if !ok {
 		return _Box{}, fault.Errorf("stage: layer %q target %q is not \"<layer> <selector>\"", forLayer, target)
 	}
-	if targetLayer == hands.stage.browserLayerName || targetLayer == "app" {
+	if hands.stage.isBrowserLayer(targetLayer) || targetLayer == "app" {
 		return hands.findAppBox(targetLayer, selector, forLayer)
 	}
 	raw, err := hands.stage.call("measureInLayer", targetLayer, selector)

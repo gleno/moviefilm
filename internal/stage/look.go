@@ -233,14 +233,18 @@ func (stage *Stage) ResetApp() error {
 	if err := stage.page.Context().ClearCookies(); err != nil {
 		return fault.Wrap(err, "stage: clearing the cookies")
 	}
-	_, err := stage.call("resetApp")
-	return err
+	if _, err := stage.call("resetApp"); err != nil {
+		return err
+	}
+	stage.clearBrowserState()
+	return nil
 }
 
 func (stage *Stage) ShowAlone(shown Shown) error {
 	if _, err := stage.call("clearLayers", []string{}); err != nil {
 		return err
 	}
+	stage.clearLayerState()
 	if _, err := stage.call("hideApp"); err != nil {
 		return err
 	}

@@ -49,6 +49,7 @@ type Stage struct {
 	loaded   bool
 	changed  chan struct{}
 
+	layerLock        sync.Mutex
 	browserLayerName string
 	browserIn        string
 	liveLayers       map[string]*_LayerState
@@ -107,12 +108,12 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	if err := stage.openBlankPageOnTheSiteOf(loaded.Moviefilm.Scenes); err != nil {
 		return nil, err
 	}
+	stage.clearLayerState()
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: starting the templates")
 	}
 	stage.site = site
 	stage.loaded = true
-	stage.liveLayers = map[string]*_LayerState{}
 	return bundle.sources, stage.takePageError()
 }
 
@@ -193,6 +194,7 @@ func (stage *Stage) openPageAt(density float64) error {
 	if err := stage.restartBrowserAt(density); err != nil {
 		return err
 	}
+	stage.clearLayerState()
 	var err error
 	if stage.page, err = stage.browser.NewPage(playwright.BrowserNewPageOptions{DeviceScaleFactor: playwright.Float(density)}); err != nil {
 		return fault.Wrap(err, "stage: opening the page")
@@ -228,6 +230,11 @@ func (stage *Stage) restartBrowserAt(density float64) error {
 		return fault.Wrap(err, "stage: starting the browser")
 	}
 	stage.lock.Lock()
+	if stage.driver == nil {
+		stage.lock.Unlock()
+		started.Close()
+		return fault.Errorf("stage: the stage is closed")
+	}
 	stage.browser = started
 	stage.lock.Unlock()
 	return nil
@@ -266,20 +273,26 @@ func (stage *Stage) noteChanged() {
 	}
 }
 
+const consoleLinesKept = 200
+
 func (stage *Stage) notePageError(thrown error) {
+	if thrown == nil {
+		return
+	}
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
 	stage.pageErrors = append(stage.pageErrors, thrown.Error())
+	if extra := len(stage.pageErrors) - consoleLinesKept; extra > 0 {
+		stage.pageErrors = slices.Delete(stage.pageErrors, 0, extra)
+	}
 }
-
-const consoleLinesKept = 200
 
 func (stage *Stage) noteConsoleLine(message playwright.ConsoleMessage) {
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
 	stage.consoleLines = append(stage.consoleLines, message.Type()+": "+message.Text())
 	if extra := len(stage.consoleLines) - consoleLinesKept; extra > 0 {
-		stage.consoleLines = stage.consoleLines[extra:]
+		stage.consoleLines = slices.Delete(stage.consoleLines, 0, extra)
 	}
 }
 
@@ -339,12 +352,112 @@ func (stage *Stage) app() playwright.Frame {
 	return stage.page.Frame(playwright.PageFrameOptions{Name: playwright.String(appName)})
 }
 
-func (stage *Stage) cloneLayerState(name string) *_LayerState {
-	existing := stage.liveLayers[name]
-	if existing == nil {
+func cloneLayer(state *_LayerState) *_LayerState {
+	if state == nil {
 		return nil
 	}
-	copied := *existing
-	copied.arguments = maps.Clone(existing.arguments)
+	copied := *state
+	copied.arguments = maps.Clone(state.arguments)
 	return &copied
+}
+
+func (stage *Stage) clearLayerState() {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	stage.liveLayers = map[string]*_LayerState{}
+	stage.browserLayerName = ""
+	stage.browserIn = ""
+}
+
+func (stage *Stage) clearBrowserState() {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	stage.browserLayerName = ""
+	stage.browserIn = ""
+}
+
+func (stage *Stage) setBrowserState(name string, keep bool, in *string) string {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	stage.browserLayerName = name
+	if !keep {
+		stage.browserIn = ""
+	}
+	if in != nil {
+		stage.browserIn = *in
+	}
+	return stage.browserIn
+}
+
+func (stage *Stage) isBrowserLayer(name string) bool {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	return stage.browserLayerName != "" && name == stage.browserLayerName
+}
+
+func (stage *Stage) snapshotLayerState() (map[string]*_LayerState, string) {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	copied := make(map[string]*_LayerState, len(stage.liveLayers))
+	for name, state := range stage.liveLayers {
+		copied[name] = cloneLayer(state)
+	}
+	return copied, stage.browserLayerName
+}
+
+func (stage *Stage) replaceLiveLayers(next map[string]*_LayerState) {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	stored := make(map[string]*_LayerState, len(next))
+	for name, state := range next {
+		stored[name] = cloneLayer(state)
+	}
+	stage.liveLayers = stored
+}
+
+func (stage *Stage) applyLayerUpdate(update script.LayerUpdate) (_LayerState, error) {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	if stage.liveLayers == nil {
+		stage.liveLayers = map[string]*_LayerState{}
+	}
+	state := stage.liveLayers[update.Name]
+	if state == nil {
+		if update.Name == script.BuiltinPointer {
+			state = &_LayerState{
+				name:      script.BuiltinPointer,
+				template:  builtinPointer,
+				arguments: map[string]any{},
+				zIndex:    1500,
+				isOverlay: true,
+			}
+			stage.liveLayers[update.Name] = state
+		} else {
+			return _LayerState{}, fault.Errorf("stage: no layer named %q", update.Name)
+		}
+	}
+	if len(update.Arguments) > 0 {
+		if state.arguments == nil {
+			state.arguments = map[string]any{}
+		}
+		maps.Copy(state.arguments, update.Arguments)
+	}
+	if update.State != "" {
+		state.state = update.State
+	}
+	if update.Show != nil {
+		state.visible = *update.Show
+	}
+	if update.At != "" {
+		state.at = update.At
+	}
+	return *cloneLayer(state), nil
+}
+
+func (stage *Stage) markLayerMounted(name string) {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	if state := stage.liveLayers[name]; state != nil {
+		state.mounted = true
+	}
 }
