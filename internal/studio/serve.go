@@ -25,6 +25,8 @@ var previewSource string
 const Help = `moviefilm studio: live preview and warm control server.
 Edited .tsx templates hot-swap without reloading the browser iframe.
 
+  GET  /health
+       lock-free liveness check returning {"ok": true, "status": "..."}
   GET  /state
        status, position, scenes, anchors, visible layer health, diagnostics, console
   POST /goto       {"at": "<point>", "play": false}
@@ -62,11 +64,23 @@ func (studio *Studio) Handler() (http.Handler, error) {
 	serveMux.HandleFunc("GET /help", func(response http.ResponseWriter, request *http.Request) {
 		io.WriteString(response, Help)
 	})
+	serveMux.HandleFunc("GET /health", func(response http.ResponseWriter, request *http.Request) {
+		writeJson(response, struct {
+			Ok     bool   `json:"ok"`
+			Status string `json:"status"`
+		}{
+			Ok:     true,
+			Status: studio.State().Status,
+		})
+	})
 	serveMux.HandleFunc("GET /frame", studio.serveFrame)
 	serveMux.HandleFunc("GET /events", studio.serveEvents)
 	serveMux.HandleFunc("GET /clip/{key}", studio.serveClip)
 	serveMux.HandleFunc("GET /state", studio.answerState(func(request *http.Request) error {
-		studio.Settle(request.Context())
+		status := studio.State().Status
+		if status != loadingStatus && status != filmingStatus {
+			studio.Settle(request.Context())
+		}
 		return nil
 	}))
 	serveMux.HandleFunc("POST /play", studio.answerState(func(*http.Request) error { return studio.Play() }))
@@ -218,10 +232,12 @@ func (studio *Studio) answerState(act func(*http.Request) error) http.HandlerFun
 			return
 		}
 		state := studio.State()
-		state.Console = studio.Console()
-		if report, err := studio.Audit(request.Context()); err == nil {
-			state.Layers = report.Layers
-			state.Diagnostics = report.Diagnostics
+		if state.Status != loadingStatus && state.Status != brokenStatus && state.Status != filmingStatus {
+			state.Console = studio.Console()
+			if report, err := studio.Audit(request.Context()); err == nil {
+				state.Layers = report.Layers
+				state.Diagnostics = report.Diagnostics
+			}
 		}
 		writeJson(response, state)
 	}

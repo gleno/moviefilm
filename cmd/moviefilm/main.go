@@ -579,13 +579,8 @@ func runStudio(ctx context.Context, arguments []string) error {
 	if err != nil {
 		return fault.Wrap(err, "the port is taken; name another with --port")
 	}
+	defer listener.Close()
 	address := "http://" + listener.Addr().String()
-	removeLock, err := studio.WriteLock(scriptPath, address)
-	if err != nil {
-		listener.Close()
-		return err
-	}
-	defer removeLock()
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -597,22 +592,32 @@ func runStudio(ctx context.Context, arguments []string) error {
 		},
 	})
 	if err != nil {
-		listener.Close()
 		return err
 	}
 	defer opened.Close()
 	handler, err := opened.Handler()
 	if err != nil {
-		listener.Close()
 		return err
 	}
 	server := &http.Server{Handler: handler}
-	context.AfterFunc(ctx, func() { server.Close() })
+	stopServer := context.AfterFunc(ctx, func() { server.Close() })
+	defer stopServer()
+	served := make(chan error, 1)
+	go func() {
+		served <- server.Serve(listener)
+	}()
+	removeLock, err := studio.WriteLock(scriptPath, address)
+	if err != nil {
+		server.Close()
+		<-served
+		return err
+	}
+	defer removeLock()
 	log.Printf("studio at %s", address)
 	if *openBrowser {
 		exec.Command("open", address).Start()
 	}
-	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
 		return fault.Wrap(err, "serving the studio")
 	}
 	return nil
