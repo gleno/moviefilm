@@ -273,3 +273,471 @@ func TestPlaceCuesSlicesMidStretchStartAndEnd(test *testing.T) {
 		test.Fatalf("cue = %+v", cues[0])
 	}
 }
+
+func TestPlanLiveRangeAndSharingTracksDoNotMutateSourceTracks(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  music: {description: guitar, duration: 5s, loop: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  audio:
+    bed: {sound: music, volume: 0.3, fade: {in: 300ms, out: 500ms}}
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps: [{say: "First scene speaking."}]
+    - id: s2
+      layers: [{name: main, template: slide, args: {title: Two}}]
+      steps: [{say: "Second scene speaking."}]
+    - id: s3
+      layers: [{name: main, template: slide, args: {title: Three}}]
+      steps: [{say: "Third scene speaking."}]
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	originalBed := allScenes[0].TrackByName("bed")
+	if originalBed.OmitFadeIn || originalBed.OmitFadeOut {
+		test.Fatalf("unexpected initial fade flags: %+v", originalBed)
+	}
+
+	chosen, err := script.ParseRange("here..+500ms")
+	if err != nil {
+		test.Fatal(err)
+	}
+	liveRange, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 1, FromLive: true}, chosen)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if originalBed.OmitFadeIn || originalBed.OmitFadeOut {
+		test.Fatalf("PlanLiveRange mutated source allScenes track: %+v", originalBed)
+	}
+	if liveRange.Scenes[0].TrackByName("bed") == originalBed {
+		test.Fatalf("PlanLiveRange reused source track pointer instead of cloning")
+	}
+
+	sourceTrack := &Track{Name: "bed", SoundName: "music", Cue: Cue{Volume: 0.3}, Fade: script.Fade{Out: script.Duration(500 * time.Millisecond)}}
+	nextTrack := &Track{Name: "bed", SoundName: "music", Cue: Cue{Volume: 0.3}, Fade: script.Fade{Out: script.Duration(time.Second)}, OmitFadeOut: true}
+	filmed := []FilmedScene{
+		{PlannedScene: PlannedScene{Tracks: []*Track{sourceTrack}}},
+		{PlannedScene: PlannedScene{Tracks: []*Track{nextTrack}}},
+	}
+	shared := sharingTracks(filmed)
+	if sourceTrack.Fade.Out != script.Duration(500*time.Millisecond) || sourceTrack.OmitFadeOut {
+		test.Fatalf("sharingTracks mutated source FilmedScene track: %+v", sourceTrack)
+	}
+	if filmed[1].PlannedScene.Tracks[0] != nextTrack {
+		test.Fatalf("sharingTracks mutated source FilmedScene Tracks slice")
+	}
+	if shared[0].Tracks[0] != shared[1].Tracks[0] || shared[0].Tracks[0].Fade.Out != script.Duration(time.Second) {
+		test.Fatalf("sharingTracks did not share cloned tracks properly: %+v", shared)
+	}
+}
+
+func TestMarkEdgeFadesDoesNotSuppressExitTrackFadesAcrossNeighbors(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  swell: {description: riser, duration: 1s}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      audio:
+        fx: {sound: swell, volume: 0.5, end: exit, fade: {in: 200ms, out: 200ms}}
+      steps: [{say: "One."}]
+    - id: s2
+      layers: [{name: main, template: slide, args: {title: Two}}]
+      audio:
+        fx: {sound: swell, volume: 0.5, end: exit, fade: {in: 200ms, out: 200ms}}
+      steps: [{say: "Two."}]
+    - id: s3
+      layers: [{name: main, template: slide, args: {title: Three}}]
+      audio:
+        fx: {sound: swell, volume: 0.5, end: exit, fade: {in: 200ms, out: 200ms}}
+      steps: [{say: "Three."}]
+`, speech.Silent{})
+
+	chosen, err := script.ParseRange("s2..s3")
+	if err != nil {
+		test.Fatal(err)
+	}
+	planned, err := PlanRange(ctx, &chosen)
+	if err != nil {
+		test.Fatal(err)
+	}
+	fx := planned.Scenes[0].TrackByName("fx")
+	if fx == nil {
+		test.Fatal("missing fx track")
+	}
+	if fx.OmitFadeIn || fx.OmitFadeOut {
+		test.Fatalf("exit track should keep fades even with same-named neighbor tracks: %+v", fx)
+	}
+
+	single := []PlannedScene{{
+		SceneIndex: 1,
+		Tracks: []*Track{{
+			Name:      "fx",
+			SoundName: "swell",
+			Cue:       Cue{Volume: 0.5},
+			Fade:      script.Fade{In: script.Duration(200 * time.Millisecond), Out: script.Duration(200 * time.Millisecond)},
+		}},
+	}}
+	markEdgeFades(loaded, single)
+	if single[0].Tracks[0].OmitFadeIn || single[0].Tracks[0].OmitFadeOut {
+		test.Fatalf("non-exit track should not suppress fades against EndExit neighbors: %+v", single[0].Tracks[0])
+	}
+}
+
+func TestOverlayStatePropagatesAcrossEverySceneInPlanAndRanges(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+  callout: {jsx: mfs/callout.tsx, args: {text: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  overlays:
+    - name: badge
+      template: callout
+      args: {text: initial}
+      show: false
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}, state: a}]
+      steps:
+        - layer: {name: badge, show: true, args: {text: after-s1}}
+        - say: "First scene."
+    - id: s2
+      layers: [{keep: main}]
+      steps:
+        - layer: {name: badge, args: {text: after-s2}}
+        - say: "Second scene."
+    - id: s3
+      layers: [{keep: main}]
+      steps:
+        - say: "Third scene."
+`, speech.Silent{})
+
+	findBadge := func(overlays []FoldedLayer) *FoldedLayer {
+		for index := range overlays {
+			if overlays[index].Name == "badge" {
+				return &overlays[index]
+			}
+		}
+		return nil
+	}
+
+	planned, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if badge := findBadge(planned[1].ScenePlay.Overlays); badge == nil || !badge.Visible || badge.Arguments["text"] != "after-s1" {
+		test.Fatalf("Plan scene 1 badge = %+v", badge)
+	}
+	if badge := findBadge(planned[2].ScenePlay.Overlays); badge == nil || !badge.Visible || badge.Arguments["text"] != "after-s2" {
+		test.Fatalf("Plan scene 2 badge = %+v", badge)
+	}
+	if _, kept := planned[1].ScenePlay.KeptLayers["main"]; !kept {
+		test.Fatalf("Plan scene 1 missing KeptLayers[main]")
+	}
+	if _, kept := planned[2].ScenePlay.KeptLayers["main"]; !kept {
+		test.Fatalf("Plan scene 2 missing KeptLayers[main]")
+	}
+
+	anchorRange, err := script.ParseRange("s1..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedAnchors, err := PlanRange(ctx, &anchorRange)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if badge := findBadge(plannedAnchors.Scenes[2].ScenePlay.Overlays); badge == nil || badge.Arguments["text"] != "after-s2" {
+		test.Fatalf("planAnchorRange scene 2 badge = %+v", badge)
+	}
+
+	timeRange, err := script.ParseRange("0s..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedTimes, err := PlanRange(ctx, &timeRange)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if badge := findBadge(plannedTimes.Scenes[2].ScenePlay.Overlays); badge == nil || badge.Arguments["text"] != "after-s2" {
+		test.Fatalf("planTimeRange scene 2 badge = %+v", badge)
+	}
+
+	liveRangeChoice, err := script.ParseRange("here..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedLive, err := PlanLiveRange(loaded, planned, ResolvedPoint{SceneIndex: 0, FromLive: true}, liveRangeChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if badge := findBadge(plannedLive.Scenes[2].ScenePlay.Overlays); badge == nil || badge.Arguments["text"] != "after-s2" {
+		test.Fatalf("PlanLiveRange scene 2 badge = %+v", badge)
+	}
+}
+
+func TestLocatePointAndTimeRangesHandleZeroLengthScenesAndEarlyOffsets(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: card
+      layers: [{name: main, template: slide, args: {title: Card}, state: a}]
+      steps:
+        - layer: {name: main, state: b}
+        - anchor: flash
+    - id: talk
+      layers: [{name: main, template: slide, args: {title: Talk}, state: a}]
+      steps:
+        - say: "Talking now."
+    - id: instant
+      layers: [{name: main, template: slide, args: {title: Instant}, state: a}]
+      steps:
+        - anchor: snap
+    - id: finale
+      layers: [{name: main, template: slide, args: {title: Finale}, state: a}]
+      steps:
+        - say: "Done."
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	locatedCard, err := LocatePoint(allScenes, script.Point{HasAnchor: true, Anchor: "card"})
+	if err != nil || locatedCard.SceneIndex != 0 {
+		test.Fatalf("LocatePoint(card) = %+v, err=%v; want scene 0", locatedCard, err)
+	}
+	locatedFlash, err := LocatePoint(allScenes, script.Point{HasAnchor: true, Anchor: "flash"})
+	if err != nil || locatedFlash.SceneIndex != 0 || locatedFlash.Position != (Position{Stretch: 0, Step: 1}) {
+		test.Fatalf("LocatePoint(flash) = %+v, err=%v; want scene 0 step 1", locatedFlash, err)
+	}
+	locatedSnap, err := LocatePoint(allScenes, script.Point{HasAnchor: true, Anchor: "snap"})
+	if err != nil || locatedSnap.SceneIndex != 2 {
+		test.Fatalf("LocatePoint(snap) = %+v, err=%v; want scene 2", locatedSnap, err)
+	}
+	locatedZeroTime, err := LocatePoint(allScenes, script.Point{Offset: 0})
+	if err != nil || locatedZeroTime.SceneIndex != 0 {
+		test.Fatalf("LocatePoint(0s) = %+v, err=%v; want scene 0", locatedZeroTime, err)
+	}
+
+	fullTimeRange, err := script.ParseRange("0s..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedTime, err := PlanRange(ctx, &fullTimeRange)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(plannedTime.Scenes) != 4 {
+		test.Fatalf("planTimeRange 0s..end included %d scenes, want all 4 including 0-length scenes", len(plannedTime.Scenes))
+	}
+
+	liveChoice, err := script.ParseRange("here..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedLive, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 0, FromLive: true}, liveChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(plannedLive.Scenes) != 4 {
+		test.Fatalf("PlanLiveRange here..end included %d scenes, want all 4 including 0-length scenes", len(plannedLive.Scenes))
+	}
+
+	earlyStretchScene := ScenePlay{
+		Stretches: []Stretch{{
+			Length: time.Second,
+			Steps:  []StepPlay{{At: 100 * time.Millisecond, Speaks: true}},
+		}},
+	}
+	pos, rem := locateTimeInScene(earlyStretchScene, 20*time.Millisecond)
+	if pos != (Position{Stretch: 0, Step: 0}) || rem < 0 {
+		test.Fatalf("locateTimeInScene returned pos=%+v rem=%s, want non-negative rem", pos, rem)
+	}
+}
+
+func TestParallelBranchLongerThanFinalSayExtendsStretchLength(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  window: {jsx: mfs/window.tsx}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: demo
+      layers:
+        - name: app
+          browser: {url: "http://localhost:8080"}
+      steps:
+        - parallel:
+            - say: "Hi."
+            - steps:
+                - wait: 5s
+`, speech.Silent{})
+
+	planned, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	stretch := planned[0].ScenePlay.Stretches[0]
+	if stretch.Length < 5*time.Second {
+		test.Fatalf("stretch.Length = %s, want at least 5s for longer parallel branch", stretch.Length)
+	}
+}
+
+func TestSlicedSceneBeforeExitOmitsExitAnchoredTracks(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  swell: {description: riser, duration: 1s}
+  music: {description: bed, duration: 5s, loop: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      audio:
+        bed: {sound: music, volume: 0.3}
+        riser: {sound: swell, volume: 0.6, end: exit}
+      steps:
+        - say: "First part."
+        - anchor: cut
+        - say: "Second part."
+`, speech.Silent{})
+
+	chosen, err := script.ParseRange("start..cut")
+	if err != nil {
+		test.Fatal(err)
+	}
+	planned, err := PlanRange(ctx, &chosen)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if planned.Scenes[0].TrackByName("riser") != nil {
+		test.Fatalf("expected EndExit riser to be omitted when scene is sliced before exit")
+	}
+	if planned.Scenes[0].TrackByName("bed") == nil {
+		test.Fatalf("expected non-exit bed track to remain")
+	}
+}
+
+func TestPlanRangeRejectsHereAnchor(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps: [{say: "One."}]
+`, speech.Silent{})
+
+	for _, text := range []string{"here..end", "here..+1s"} {
+		chosen, err := script.ParseRange(text)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if _, err := PlanRange(ctx, &chosen); err == nil {
+			test.Errorf("PlanRange(%q) succeeded, want error rejecting live here range", text)
+		}
+	}
+}
+
+func TestPlanLiveRangeWithNegativeOffsetDisablesFromLiveAndBuildsHurryScenes(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  window: {jsx: mfs/window.tsx}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers:
+        - name: app
+          browser: {url: "http://localhost:8080"}
+      steps:
+        - say: "First browser scene."
+    - id: s2
+      layers:
+        - keep: app
+      steps:
+        - say: "Second browser scene."
+    - id: s3
+      layers:
+        - keep: app
+      steps:
+        - say: "Third browser scene."
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	chosen, err := script.ParseRange("here-500ms..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	rewound, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 2, Offset: -500 * time.Millisecond, FromLive: true}, chosen)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if rewound.Scenes[0].ScenePlay.FromLive {
+		test.Fatalf("expected FromLive=false for negative offset live range")
+	}
+	if len(rewound.HurryScenes) == 0 || rewound.HurryScenes[0].SceneIndex != 0 {
+		test.Fatalf("expected HurryScenes to include scene 0, got %+v", rewound.HurryScenes)
+	}
+
+	directChoice, err := script.ParseRange("here..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	direct, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 2, Offset: 0, FromLive: true}, directChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if !direct.Scenes[0].ScenePlay.FromLive {
+		test.Fatalf("expected FromLive=true for direct live range with zero offset")
+	}
+	if len(direct.HurryScenes) != 0 {
+		test.Fatalf("expected no HurryScenes when FromLive=true, got %+v", direct.HurryScenes)
+	}
+}

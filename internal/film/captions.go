@@ -18,6 +18,7 @@ func (assembly Assembly) captionCues(plannedScenes []PlannedScene, playeds []Pla
 	for sceneIndex, plannedScene := range plannedScenes {
 		chunkLength := assembly.Chunks[sceneIndex].Length
 		played := playeds[sceneIndex]
+		sceneStartCueCount := len(cues)
 		for stretchIndex, stretch := range plannedScene.ScenePlay.Stretches {
 			stretchStart, wasPlayed := played.StretchStarts[stretchIndex]
 			if !wasPlayed {
@@ -28,7 +29,7 @@ func (assembly Assembly) captionCues(plannedScenes []PlannedScene, playeds []Pla
 				stretchEnd = filmedEnd
 			}
 			stretchCues := stretch.makeCues(sceneStarted, stretchStart, stretchEnd, chunkLength)
-			if len(stretch.Steps) > 0 && stretch.Steps[0].Continues && len(cues) > 0 && len(stretchCues) > 0 {
+			if len(stretch.Steps) > 0 && stretch.Steps[0].Continues && len(cues) > sceneStartCueCount && len(stretchCues) > 0 && cues[len(cues)-1].text == stretchCues[0].text {
 				cues[len(cues)-1].end = stretchCues[0].end
 				stretchCues = stretchCues[1:]
 			}

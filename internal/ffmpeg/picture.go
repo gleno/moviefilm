@@ -1,7 +1,6 @@
 package ffmpeg
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -15,7 +14,7 @@ import (
 
 type _Picture struct {
 	encoder       *exec.Cmd
-	complaints    *bytes.Buffer
+	complaints    *_LockedBuffer
 	frames        io.WriteCloser
 	pace          _Pace
 	previousFrame []byte
@@ -43,9 +42,11 @@ func (_Ffmpeg) OpenPicture(ctx context.Context, pictureFile film.PictureFile) (f
 }
 
 func (picture *_Picture) WriteFrame(frame film.Frame) error {
-	for range picture.pace.countCopiesOfPreviousFrame(frame.At) {
-		if _, err := picture.frames.Write(picture.previousFrame); err != nil {
-			return fault.Wrapf(err, "ffmpeg: writing a frame: %s", picture.complaints)
+	if len(picture.previousFrame) > 0 {
+		for range picture.pace.countCopiesOfPreviousFrame(frame.At) {
+			if _, err := picture.frames.Write(picture.previousFrame); err != nil {
+				return fault.Wrapf(err, "ffmpeg: writing a frame: %s", picture.complaints)
+			}
 		}
 	}
 	picture.previousFrame = frame.Jpeg
@@ -53,11 +54,18 @@ func (picture *_Picture) WriteFrame(frame film.Frame) error {
 }
 
 func (picture *_Picture) Close() error {
-	if err := picture.frames.Close(); err != nil {
-		return fault.Wrap(err, "ffmpeg: closing the picture")
+	var writeErr error
+	if picture.pace.writtenFrameCount == 0 && len(picture.previousFrame) > 0 {
+		if _, err := picture.frames.Write(picture.previousFrame); err != nil {
+			writeErr = fault.Wrapf(err, "ffmpeg: writing a frame: %s", picture.complaints)
+		} else {
+			picture.pace.writtenFrameCount++
+		}
 	}
-	if err := picture.encoder.Wait(); err != nil {
-		return fault.Wrapf(err, "ffmpeg: encoding the picture: %s", picture.complaints)
+	closeErr := fault.Wrap(picture.frames.Close(), "ffmpeg: closing the picture")
+	waitErr := picture.encoder.Wait()
+	if waitErr != nil {
+		waitErr = fault.Wrapf(waitErr, "ffmpeg: encoding the picture: %s", picture.complaints)
 	}
-	return nil
+	return fault.Coalesce(writeErr, closeErr, waitErr)
 }

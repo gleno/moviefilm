@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
@@ -410,5 +411,174 @@ func TestTrimmedMidStretchCuePlaysOnlyItsSlicedWindow(test *testing.T) {
 	silences := hear(test, output, "0.3").silences
 	if len(silences) != 1 || !near(silences[0][0], 1.0) {
 		test.Errorf("trimmed 1s slice in 3s scene left silences: %v", silences)
+	}
+}
+
+func TestAssembleFilmRejectsEmptyChunks(test *testing.T) {
+	ctx, cancel := context.WithTimeout(test.Context(), 3*time.Second)
+	defer cancel()
+	output := filepath.Join(test.TempDir(), "empty.mp4")
+	err := NewFilmAssembler().AssembleFilm(ctx, film.Assembly{Output: output})
+	if err == nil {
+		test.Fatalf("expected error for empty chunks, got nil")
+	}
+	if ctx.Err() != nil {
+		test.Fatalf("AssembleFilm hung on empty chunks instead of rejecting immediately: %v", err)
+	}
+}
+
+func TestAssembleFilmWithZeroLengthChunkCompletesWithoutHanging(test *testing.T) {
+	ctx, cancel := context.WithTimeout(test.Context(), 5*time.Second)
+	defer cancel()
+	still := recordStill(test, "zero", time.Second)
+	output := filepath.Join(test.TempDir(), "zero.mp4")
+	err := NewFilmAssembler().AssembleFilm(ctx, film.Assembly{
+		Output: output,
+		Chunks: []film.Chunk{{PictureFile: still, Length: 0}},
+	})
+	if err != nil {
+		test.Fatalf("AssembleFilm with zero-length chunk failed: %v", err)
+	}
+}
+
+func TestZeroLengthChunkSkipsBackgroundSpansAndExitTracks(test *testing.T) {
+	workshop := test.TempDir()
+	bed := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
+	riser := &film.Track{Name: "riser", Cue: film.Cue{Clip: makeTone(500 * time.Millisecond), Volume: 1}, End: script.EndExit}
+	soundtrack := &_Soundtrack{workshop: workshop, length: time.Second}
+	layers, err := soundtrack.layersOf(test.Context(), []film.Chunk{
+		{Length: 0, Tracks: []*film.Track{bed, riser}},
+		{Length: time.Second},
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(layers) != 0 {
+		test.Fatalf("expected 0 layers for zero-length chunk tracks, got %+v", layers)
+	}
+}
+
+func TestPictureHandlesSingleInstantFrameAndLateFirstFrame(test *testing.T) {
+	instantFile := film.PictureFile{Path: filepath.Join(test.TempDir(), "instant.mp4"), Size: script.Size{Width: 320, Height: 180}, FrameRate: 10}
+	recordPicture(test, instantFile, film.Frame{Jpeg: makeSolidJpeg(test, red), At: 0})
+	probed := runTool(test, "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1", instantFile.Path)
+	if !strings.Contains(probed, "nb_read_frames=1") {
+		test.Errorf("expected 1 frame for instant picture, got:\n%s", probed)
+	}
+
+	lateFile := film.PictureFile{Path: filepath.Join(test.TempDir(), "late.mp4"), Size: script.Size{Width: 320, Height: 180}, FrameRate: 10}
+	recordPicture(test, lateFile,
+		film.Frame{Jpeg: makeSolidJpeg(test, red), At: 200 * time.Millisecond},
+		film.Frame{Jpeg: makeSolidJpeg(test, blue), At: time.Second},
+	)
+	probedLate := runTool(test, "ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1", lateFile.Path)
+	if !strings.Contains(probedLate, "nb_read_frames=10") {
+		test.Errorf("expected 10 frames for late-first-frame picture, got:\n%s", probedLate)
+	}
+}
+
+func TestPictureCloseReapsEncoderAndDoesNotRaceOnComplaints(test *testing.T) {
+	pictureFile := film.PictureFile{Path: filepath.Join(test.TempDir(), "bad.mp4"), Size: script.Size{Width: 320, Height: 180}, FrameRate: 10}
+	opened, err := NewFilmAssembler().OpenPicture(test.Context(), pictureFile)
+	if err != nil {
+		test.Fatal(err)
+	}
+	picture := opened.(*_Picture)
+	garbage := bytes.Repeat([]byte("not-a-jpeg"), 1024)
+	_ = picture.WriteFrame(film.Frame{Jpeg: garbage, At: 0})
+	for index := 1; index <= 20; index++ {
+		if err := picture.WriteFrame(film.Frame{Jpeg: garbage, At: time.Duration(index) * 100 * time.Millisecond}); err != nil {
+			break
+		}
+	}
+	_ = picture.frames.Close()
+	_ = picture.Close()
+	if picture.encoder.ProcessState == nil {
+		test.Fatalf("expected encoder process to be reaped after Close even when frames.Close errored")
+	}
+}
+
+func TestAssembleFilmEscapesSingleQuotesAndRejectsNewlinesInChunkPaths(test *testing.T) {
+	quotedDir := filepath.Join(test.TempDir(), "bob's clip")
+	quotedFile := film.PictureFile{Path: filepath.Join(quotedDir, "scene's.mp4"), Size: script.Size{Width: 320, Height: 180}, FrameRate: 10}
+	recordPicture(test, quotedFile,
+		film.Frame{Jpeg: makeSolidJpeg(test, red), At: 0},
+		film.Frame{Jpeg: makeSolidJpeg(test, red), At: time.Second},
+	)
+	output := filepath.Join(test.TempDir(), "quoted.mp4")
+	if err := NewFilmAssembler().AssembleFilm(test.Context(), film.Assembly{
+		Output: output,
+		Chunks: []film.Chunk{{PictureFile: quotedFile, Length: time.Second}},
+	}); err != nil {
+		test.Fatalf("AssembleFilm failed on single-quoted chunk path: %v", err)
+	}
+
+	for _, bad := range []string{"bad\npath.mp4", "bad\rpath.mp4"} {
+		err := NewFilmAssembler().AssembleFilm(test.Context(), film.Assembly{
+			Output: filepath.Join(test.TempDir(), "rejected.mp4"),
+			Chunks: []film.Chunk{{PictureFile: film.PictureFile{Path: bad}, Length: time.Second}},
+		})
+		if err == nil {
+			test.Errorf("expected error for chunk path containing newline %q, got nil", bad)
+		}
+	}
+}
+
+func TestExitAnchoredTrackAppliesFadeInAndFadeOut(test *testing.T) {
+	faded := &film.Track{
+		Name: "riser",
+		Cue:  film.Cue{Clip: makeTone(3 * time.Second), Volume: 1},
+		End:  script.EndExit,
+		Fade: script.Fade{In: script.Duration(time.Second), Out: script.Duration(time.Second)},
+	}
+	output := assemble(test, film.Chunk{PictureFile: recordStill(test, "faded-exit", 4*time.Second), Length: 4 * time.Second, Tracks: []*film.Track{faded}})
+	opening := meanVolumeBetween(test, output, "1.02", "1.25")
+	middle := meanVolumeBetween(test, output, "2.2", "2.8")
+	closing := meanVolumeBetween(test, output, "3.75", "3.98")
+	if middle-opening < 6 || middle-closing < 6 {
+		test.Errorf("exit track with 1s fades opens at %.1f dB, plays at %.1f dB and closes at %.1f dB", opening, middle, closing)
+	}
+
+	omitted := &film.Track{
+		Name:        "riser",
+		Cue:         film.Cue{Clip: makeTone(3 * time.Second), Volume: 1},
+		End:         script.EndExit,
+		Fade:        script.Fade{In: script.Duration(time.Second), Out: script.Duration(time.Second)},
+		OmitFadeIn:  true,
+		OmitFadeOut: true,
+	}
+	abrupt := assemble(test, film.Chunk{PictureFile: recordStill(test, "omitted-exit", 4*time.Second), Length: 4 * time.Second, Tracks: []*film.Track{omitted}})
+	abruptOpen := meanVolumeBetween(test, abrupt, "1.02", "1.25")
+	abruptMid := meanVolumeBetween(test, abrupt, "2.2", "2.8")
+	abruptClose := meanVolumeBetween(test, abrupt, "3.75", "3.98")
+	if math.Abs(abruptOpen-abruptMid) > 1 || math.Abs(abruptClose-abruptMid) > 1 {
+		test.Errorf("exit track with omitted fades should stay flat: open=%.1f dB mid=%.1f dB close=%.1f dB", abruptOpen, abruptMid, abruptClose)
+	}
+}
+
+func TestMixInPartsUsesUniqueFilenamesAcrossRecursiveTiers(test *testing.T) {
+	workshop := test.TempDir()
+	soundtrack := &_Soundtrack{
+		workshop:        workshop,
+		length:          1800 * time.Millisecond,
+		maxLayersPerMix: 2,
+	}
+	var placedCues []film.PlacedCue
+	for index := range 5 {
+		placedCues = append(placedCues, film.PlacedCue{
+			Cue: film.Cue{Clip: makeTone(100 * time.Millisecond), Volume: 1},
+			At:  100*time.Millisecond + time.Duration(index)*300*time.Millisecond,
+		})
+	}
+	layers, err := soundtrack.layersOf(test.Context(), []film.Chunk{{Length: soundtrack.length, PlacedCues: placedCues}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	mixed := filepath.Join(workshop, "soundtrack.wav")
+	if err := soundtrack.mix(test.Context(), layers, mixed); err != nil {
+		test.Fatalf("recursive mixInParts failed: %v", err)
+	}
+	if silences := hear(test, mixed, "0.1").silences; len(silences) != 6 {
+		test.Errorf("five tones across recursive mixInParts tiers should leave 6 silences, got %d: %v", len(silences), silences)
 	}
 }

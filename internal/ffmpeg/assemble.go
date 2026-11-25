@@ -14,13 +14,16 @@ import (
 )
 
 func (_Ffmpeg) AssembleFilm(ctx context.Context, assembly film.Assembly) error {
+	if len(assembly.Chunks) == 0 {
+		return fault.Errorf("ffmpeg: assembling film: no chunks")
+	}
 	workshop, err := os.MkdirTemp("", "moviefilm-")
 	if err != nil {
 		return fault.Wrap(err, "ffmpeg: making a workshop")
 	}
 	defer os.RemoveAll(workshop)
 
-	soundtrack := _Soundtrack{workshop: workshop, length: lengthOf(assembly.Chunks)}
+	soundtrack := &_Soundtrack{workshop: workshop, length: lengthOf(assembly.Chunks)}
 	layers, err := soundtrack.layersOf(ctx, assembly.Chunks)
 	if err != nil {
 		return err
@@ -51,7 +54,11 @@ func joinPictures(ctx context.Context, assembly film.Assembly, joinPaths _JoinPa
 	}
 	var list strings.Builder
 	for _, chunk := range assembly.Chunks {
-		fmt.Fprintf(&list, "file '%s'\n", chunk.PictureFile.Path)
+		if strings.ContainsAny(chunk.PictureFile.Path, "\n\r") {
+			return fault.Errorf("ffmpeg: chunk picture path contains newline: %q", chunk.PictureFile.Path)
+		}
+		escaped := strings.ReplaceAll(chunk.PictureFile.Path, "'", `'\''`)
+		fmt.Fprintf(&list, "file '%s'\n", escaped)
 	}
 	listed := filepath.Join(joinPaths.workshop, "pictures.txt")
 	if err := os.WriteFile(listed, []byte(list.String()), 0o644); err != nil {

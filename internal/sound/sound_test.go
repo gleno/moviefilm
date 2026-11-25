@@ -5,6 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -92,5 +96,95 @@ func TestABudgetedSoundRefusesTheSoundThatWouldOverspend(test *testing.T) {
 	}
 	if len(counting.calls) != 1 {
 		test.Errorf("the sound was made %d times: %v", len(counting.calls), counting.calls)
+	}
+}
+
+func TestReadOnlySoundCacheUsesCachedHitWithoutWritingMiss(test *testing.T) {
+	directory := test.TempDir()
+	writer := Cached{Synthesizer: Silent{}, Directory: directory}
+	if _, err := writer.SynthesizeSound(test.Context(), knock); err != nil {
+		test.Fatal(err)
+	}
+	counting := &_CountingSynthesizer{}
+	reader := Cached{Synthesizer: counting, Directory: directory, ReadOnly: true}
+	if _, err := reader.SynthesizeSound(test.Context(), knock); err != nil {
+		test.Fatal(err)
+	}
+	if len(counting.calls) != 0 {
+		test.Fatalf("expected cache hit, got %d calls", len(counting.calls))
+	}
+	missed := knock
+	missed.Description = "uncached knock"
+	if _, err := reader.SynthesizeSound(test.Context(), missed); err != nil {
+		test.Fatal(err)
+	}
+	if len(counting.calls) != 1 {
+		test.Fatalf("expected 1 miss call, got %d", len(counting.calls))
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(entries) != 2 {
+		test.Fatalf("expected only 2 files (1 cached entry), got %d", len(entries))
+	}
+}
+
+func TestSoundCacheRejectsEmptyFormatFile(test *testing.T) {
+	directory := test.TempDir()
+	key := makeCacheKey(knock)
+	if err := os.WriteFile(filepath.Join(directory, key+".audio"), []byte("audio"), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, key+".format"), nil, 0o644); err != nil {
+		test.Fatal(err)
+	}
+	cached := Cached{Synthesizer: Silent{}, Directory: directory}
+	if _, err := cached.SynthesizeSound(test.Context(), knock); err == nil {
+		test.Fatalf("expected error for empty format file, got nil")
+	}
+}
+
+type _ConcurrentSoundSynthesizer struct{}
+
+func (_ConcurrentSoundSynthesizer) SynthesizeSound(_ context.Context, declared script.Sound) (Clip, error) {
+	payload := strings.Repeat(declared.Description, 256)
+	return Clip{Audio: []byte(payload), Format: "wav"}, nil
+}
+
+func TestSoundCacheHandlesConcurrentReadsAndWritesAtomically(test *testing.T) {
+	directory := test.TempDir()
+	cached := Cached{Synthesizer: _ConcurrentSoundSynthesizer{}, Directory: directory}
+	expectedAudio := strings.Repeat(knock.Description, 256)
+	var group sync.WaitGroup
+	errs := make(chan error, 64)
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 4 {
+				clip, err := cached.SynthesizeSound(test.Context(), knock)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if clip.Format != "wav" || string(clip.Audio) != expectedAudio {
+					errs <- fmt.Errorf("corrupt clip: format=%q audioLen=%d", clip.Format, len(clip.Audio))
+					return
+				}
+			}
+		}()
+	}
+	group.Wait()
+	close(errs)
+	for err := range errs {
+		test.Fatal(err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(entries) != 2 {
+		test.Fatalf("expected 2 cache files without leftover temp files, got %d", len(entries))
 	}
 }

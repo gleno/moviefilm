@@ -15,13 +15,19 @@ import (
 )
 
 func Plan(ctx context.Context) ([]PlannedScene, error) {
-	scenes := ioc.GetProvided[script.Script](ctx).Moviefilm.Scenes
+	loaded := ioc.GetProvided[script.Script](ctx)
+	scenes := loaded.Moviefilm.Scenes
 	var plannedScenes []PlannedScene
 	for index, scene := range scenes {
 		log.Printf("speaking scene %d of %d", index+1, len(scenes))
 		plannedScene, err := PlanScene(ctx, index, scene)
 		if err != nil {
 			return nil, fault.Wrapf(err, "moviefilm.scenes[%d]", index)
+		}
+		overlays, kept := FoldStateBefore(loaded, index)
+		plannedScene.ScenePlay.Overlays = overlays
+		if index > 0 {
+			plannedScene.ScenePlay.KeptLayers = kept
 		}
 		plannedScenes = append(plannedScenes, plannedScene)
 	}
@@ -92,7 +98,9 @@ func FilmScene(ctx context.Context, number int, plannedScene PlannedScene) (Film
 func sharingTracks(filmedScenes []FilmedScene) []PlannedScene {
 	plannedScenes := make([]PlannedScene, len(filmedScenes))
 	for index, filmedScene := range filmedScenes {
-		plannedScenes[index] = filmedScene.PlannedScene
+		plannedScene := filmedScene.PlannedScene
+		plannedScene.Tracks = cloneTracks(plannedScene.Tracks)
+		plannedScenes[index] = plannedScene
 	}
 	shareTracks(plannedScenes)
 	return plannedScenes

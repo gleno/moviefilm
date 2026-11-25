@@ -218,11 +218,16 @@ func PlanRange(ctx context.Context, chosen *script.Range) (PlannedRange, error) 
 	if chosen.Scene != "" {
 		return planSingleScene(ctx, loaded, chosen.Scene)
 	}
-	fromLive := chosen.From != nil && chosen.From.HasAnchor && chosen.From.Anchor == "here"
-	if needsFullTimeline(*chosen) {
-		return planTimeRange(ctx, loaded, *chosen, fromLive)
+	if chosen.From != nil && chosen.From.HasAnchor && chosen.From.Anchor == "here" {
+		return PlannedRange{}, fault.Errorf("range starting at %q requires a live studio session", "here")
 	}
-	return planAnchorRange(ctx, loaded, *chosen, fromLive)
+	if chosen.To != nil && chosen.To.HasAnchor && chosen.To.Anchor == "here" {
+		return PlannedRange{}, fault.Errorf("range ending at %q requires a live studio session", "here")
+	}
+	if needsFullTimeline(*chosen) {
+		return planTimeRange(ctx, loaded, *chosen)
+	}
+	return planAnchorRange(ctx, loaded, *chosen)
 }
 
 func needsFullTimeline(chosen script.Range) bool {
@@ -247,11 +252,14 @@ func planSingleScene(ctx context.Context, loaded script.Script, sceneId string) 
 			}
 			overlays, kept := FoldStateBefore(loaded, index)
 			planned.ScenePlay.Overlays = overlays
-			planned.ScenePlay.KeptLayers = kept
-			markEdgeFades(loaded, []PlannedScene{planned})
+			if index > 0 {
+				planned.ScenePlay.KeptLayers = kept
+			}
+			plannedScenes := []PlannedScene{planned}
+			markEdgeFades(loaded, plannedScenes)
 			return PlannedRange{
 				HurryScenes: BuildHurryScenes(loaded, index),
-				Scenes:      []PlannedScene{planned},
+				Scenes:      plannedScenes,
 				FromLabel:   sceneId,
 				ToLabel:     sceneId,
 			}, nil
@@ -260,11 +268,11 @@ func planSingleScene(ctx context.Context, loaded script.Script, sceneId string) 
 	return PlannedRange{}, fault.Errorf("no scene with id %q", sceneId)
 }
 
-func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Range, fromLive bool) (PlannedRange, error) {
+func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Range) (PlannedRange, error) {
 	scenes := loaded.Moviefilm.Scenes
 	fromScene, fromAnchor := 0, ""
 	fromLabel, toLabel := "start", "end"
-	if chosen.From != nil && !fromLive && chosen.From.Anchor != "start" {
+	if chosen.From != nil && chosen.From.Anchor != "start" {
 		if chosen.From.Anchor == "end" {
 			return PlannedRange{}, fault.Errorf("range starts at end and is empty")
 		}
@@ -277,9 +285,6 @@ func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Ra
 			fromAnchor = chosen.From.Anchor
 		}
 		fromLabel = chosen.From.Anchor
-	}
-	if fromLive {
-		fromLabel = "here"
 	}
 
 	toScene, toAnchor := len(scenes), ""
@@ -352,10 +357,9 @@ func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Ra
 		}
 		plannedScene.ScenePlay.From = fromPos
 		plannedScene.ScenePlay.To = toPos
-		if index == fromScene {
-			plannedScene.ScenePlay.FromLive = fromLive
-			overlays, kept := FoldStateBefore(loaded, index)
-			plannedScene.ScenePlay.Overlays = overlays
+		overlays, kept := FoldStateBefore(loaded, index)
+		plannedScene.ScenePlay.Overlays = overlays
+		if index > 0 {
 			plannedScene.ScenePlay.KeptLayers = kept
 		}
 		if hasStepsInSlice(plannedScene.ScenePlay) {
@@ -367,12 +371,8 @@ func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Ra
 	}
 	shareTracks(planned)
 	markEdgeFades(loaded, planned)
-	var hurry []ScenePlay
-	if !fromLive {
-		hurry = BuildHurryScenes(loaded, planned[0].SceneIndex)
-	}
 	return PlannedRange{
-		HurryScenes: hurry,
+		HurryScenes: BuildHurryScenes(loaded, planned[0].SceneIndex),
 		Scenes:      planned,
 		FromLabel:   fromLabel,
 		ToLabel:     toLabel,
@@ -383,7 +383,7 @@ func PlannedSceneListErr(err error, index int) (PlannedRange, error) {
 	return PlannedRange{}, fault.Wrapf(err, "moviefilm.scenes[%d]", index)
 }
 
-func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Range, fromLive bool) (PlannedRange, error) {
+func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Range) (PlannedRange, error) {
 	allScenes, err := Plan(ctx)
 	if err != nil {
 		return PlannedRange{}, err
@@ -391,16 +391,13 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 	totalDuration := totalFilmLength(allScenes)
 	fromTime := time.Duration(0)
 	fromLabel := "start"
-	if chosen.From != nil && !fromLive {
+	if chosen.From != nil {
 		resolved, err := ResolvePointTime(allScenes, *chosen.From)
 		if err != nil {
 			return PlannedRange{}, err
 		}
 		fromTime = clampDuration(resolved, 0, totalDuration)
 		fromLabel = formatPointLabel(*chosen.From)
-	}
-	if fromLive {
-		fromLabel = "here"
 	}
 	toTime := totalDuration
 	toLabel := "end"
@@ -424,11 +421,12 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 	for _, scene := range allScenes {
 		length := scene.ScenePlay.TotalLength()
 		sceneEnd := cursor + length
-		if sceneEnd <= fromTime || cursor >= toTime {
+		if !sceneInTimeRange(cursor, length, fromTime, toTime) {
 			cursor = sceneEnd
 			continue
 		}
 		sliced := scene
+		sliced.Tracks = cloneTracks(scene.Tracks)
 		if fromTime > cursor {
 			pos, rem := locateTimeInScene(scene.ScenePlay, fromTime-cursor)
 			sliced.ScenePlay.From = pos
@@ -439,10 +437,9 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 			sliced.ScenePlay.To = &pos
 			sliced.ScenePlay.ToOffset = &rem
 		}
-		if len(planned) == 0 {
-			sliced.ScenePlay.FromLive = fromLive
-			overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
-			sliced.ScenePlay.Overlays = overlays
+		overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
+		sliced.ScenePlay.Overlays = overlays
+		if sliced.SceneIndex > 0 {
 			sliced.ScenePlay.KeptLayers = kept
 		}
 		planned = append(planned, sliced)
@@ -453,16 +450,33 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 	}
 	shareTracks(planned)
 	markEdgeFades(loaded, planned)
-	var hurry []ScenePlay
-	if !fromLive {
-		hurry = BuildHurryScenes(loaded, planned[0].SceneIndex)
-	}
 	return PlannedRange{
-		HurryScenes: hurry,
+		HurryScenes: BuildHurryScenes(loaded, planned[0].SceneIndex),
 		Scenes:      planned,
 		FromLabel:   fromLabel,
 		ToLabel:     toLabel,
 	}, nil
+}
+
+func sceneInTimeRange(cursor time.Duration, length time.Duration, fromTime time.Duration, toTime time.Duration) bool {
+	if length == 0 {
+		return cursor >= fromTime && cursor < toTime
+	}
+	return cursor+length > fromTime && cursor < toTime
+}
+
+func cloneTracks(tracks []*Track) []*Track {
+	if len(tracks) == 0 {
+		return nil
+	}
+	cloned := make([]*Track, len(tracks))
+	for index, track := range tracks {
+		if track != nil {
+			copied := *track
+			cloned[index] = &copied
+		}
+	}
+	return cloned
 }
 
 func ResolvePointTime(scenes []PlannedScene, point script.Point) (time.Duration, error) {
@@ -494,6 +508,29 @@ func LocatePoint(scenes []PlannedScene, point script.Point) (ResolvedPoint, erro
 	if point.HasAnchor && point.Anchor == "here" {
 		return ResolvedPoint{FromLive: true, Offset: point.Offset}, nil
 	}
+	if point.HasAnchor && point.Offset == 0 {
+		if len(scenes) == 0 {
+			return ResolvedPoint{}, fault.Errorf("script has no scenes")
+		}
+		if point.Anchor == "start" {
+			return ResolvedPoint{SceneIndex: scenes[0].SceneIndex}, nil
+		}
+		if point.Anchor == "end" {
+			last := scenes[len(scenes)-1]
+			return ResolvedPoint{SceneIndex: last.SceneIndex, Position: last.ScenePlay.End()}, nil
+		}
+		for _, scene := range scenes {
+			if scene.ScenePlay.Scene.Id == point.Anchor {
+				return ResolvedPoint{SceneIndex: scene.SceneIndex}, nil
+			}
+			for _, anchor := range scene.Anchors {
+				if anchor.Name == point.Anchor {
+					return ResolvedPoint{SceneIndex: scene.SceneIndex, Position: anchor.Position}, nil
+				}
+			}
+		}
+		return ResolvedPoint{}, fault.Errorf("no anchor or scene named %q", point.Anchor)
+	}
 	targetTime, err := ResolvePointTime(scenes, point)
 	if err != nil {
 		return ResolvedPoint{}, err
@@ -501,9 +538,9 @@ func LocatePoint(scenes []PlannedScene, point script.Point) (ResolvedPoint, erro
 	total := totalFilmLength(scenes)
 	targetTime = clampDuration(targetTime, 0, total)
 	var cursor time.Duration
-	for _, scene := range scenes {
+	for index, scene := range scenes {
 		length := scene.ScenePlay.TotalLength()
-		if targetTime < cursor+length || scene.SceneIndex == len(scenes)-1 {
+		if targetTime < cursor+length || (length == 0 && targetTime == cursor) || index == len(scenes)-1 {
 			pos, rem := locateTimeInScene(scene.ScenePlay, targetTime-cursor)
 			return ResolvedPoint{SceneIndex: scene.SceneIndex, Position: pos, Offset: rem}, nil
 		}
@@ -521,13 +558,17 @@ func locateTimeInScene(scenePlay ScenePlay, at time.Duration) (Position, time.Du
 		stretchTotal := stretch.Length + stretch.Linger
 		if at < cursor+stretchTotal {
 			within := at - cursor
+			if len(stretch.Steps) == 0 {
+				return Position{Stretch: stretchIndex}, within
+			}
 			chosenStep := 0
 			for stepIndex, stepPlay := range stretch.Steps {
 				if stepPlay.At <= within {
 					chosenStep = stepIndex
 				}
 			}
-			return Position{Stretch: stretchIndex, Step: chosenStep}, within - stretch.Steps[chosenStep].At
+			rem := max(within-stretch.Steps[chosenStep].At, 0)
+			return Position{Stretch: stretchIndex, Step: chosenStep}, rem
 		}
 		cursor += stretchTotal
 	}
@@ -644,12 +685,17 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 	for _, scene := range allScenes {
 		length := scene.ScenePlay.TotalLength()
 		sceneEnd := cursor + length
-		if sceneEnd <= fromTime || cursor >= toTime {
+		if !sceneInTimeRange(cursor, length, fromTime, toTime) || (length == 0 && from.Offset >= 0 && scene.SceneIndex < from.SceneIndex) {
 			cursor = sceneEnd
 			continue
 		}
 		sliced := scene
-		if fromTime > cursor {
+		sliced.Tracks = cloneTracks(scene.Tracks)
+		if len(planned) == 0 && from.Offset == 0 && sliced.SceneIndex == from.SceneIndex {
+			sliced.ScenePlay.From = from.Position
+			sliced.ScenePlay.FromOffset = 0
+			sliced.ScenePlay.FromLive = true
+		} else if fromTime > cursor {
 			pos, rem := locateTimeInScene(scene.ScenePlay, fromTime-cursor)
 			sliced.ScenePlay.From = pos
 			sliced.ScenePlay.FromOffset = rem
@@ -659,10 +705,9 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 			sliced.ScenePlay.To = &pos
 			sliced.ScenePlay.ToOffset = &rem
 		}
-		if len(planned) == 0 {
-			sliced.ScenePlay.FromLive = true
-			overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
-			sliced.ScenePlay.Overlays = overlays
+		overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
+		sliced.ScenePlay.Overlays = overlays
+		if sliced.SceneIndex > 0 {
 			sliced.ScenePlay.KeptLayers = kept
 		}
 		planned = append(planned, sliced)
@@ -673,10 +718,15 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 	}
 	shareTracks(planned)
 	markEdgeFades(loaded, planned)
+	var hurry []ScenePlay
+	if !planned[0].ScenePlay.FromLive {
+		hurry = BuildHurryScenes(loaded, planned[0].SceneIndex)
+	}
 	return PlannedRange{
-		Scenes:    planned,
-		FromLabel: "here",
-		ToLabel:   toLabel,
+		HurryScenes: hurry,
+		Scenes:      planned,
+		FromLabel:   "here",
+		ToLabel:     toLabel,
 	}, nil
 }
 
@@ -684,21 +734,37 @@ func markEdgeFades(loaded script.Script, planned []PlannedScene) {
 	if len(planned) == 0 {
 		return
 	}
-	first := planned[0]
+	for index := range planned {
+		if planned[index].ScenePlay.To == nil {
+			continue
+		}
+		var kept []*Track
+		for _, track := range planned[index].Tracks {
+			if track != nil && track.End == script.EndExit {
+				continue
+			}
+			kept = append(kept, track)
+		}
+		planned[index].Tracks = kept
+	}
+	first := &planned[0]
 	if first.SceneIndex > 0 || first.ScenePlay.From.Stretch > 0 || first.ScenePlay.From.Step > 0 || first.ScenePlay.FromOffset > 0 {
 		var prevTracks map[string]script.AudioTrack
 		if first.SceneIndex > 0 {
 			prevTracks = mergeAudioTracks(loaded, loaded.Moviefilm.Scenes[first.SceneIndex-1])
 		}
 		for _, track := range first.Tracks {
+			if track == nil || track.End == script.EndExit {
+				continue
+			}
 			if first.ScenePlay.From.Stretch > 0 || first.ScenePlay.From.Step > 0 || first.ScenePlay.FromOffset > 0 {
 				track.OmitFadeIn = true
-			} else if prev, ok := prevTracks[track.Name]; ok && prev.Sound == track.SoundName && prev.Loudness() == track.Volume {
+			} else if prev, ok := prevTracks[track.Name]; ok && prev.End != script.EndExit && prev.Sound == track.SoundName && prev.Loudness() == track.Volume {
 				track.OmitFadeIn = true
 			}
 		}
 	}
-	last := planned[len(planned)-1]
+	last := &planned[len(planned)-1]
 	cutMid := last.ScenePlay.To != nil
 	hasNext := last.SceneIndex+1 < len(loaded.Moviefilm.Scenes)
 	var nextTracks map[string]script.AudioTrack
@@ -706,9 +772,12 @@ func markEdgeFades(loaded script.Script, planned []PlannedScene) {
 		nextTracks = mergeAudioTracks(loaded, loaded.Moviefilm.Scenes[last.SceneIndex+1])
 	}
 	for _, track := range last.Tracks {
+		if track == nil || track.End == script.EndExit {
+			continue
+		}
 		if cutMid {
 			track.OmitFadeOut = true
-		} else if next, ok := nextTracks[track.Name]; ok && next.Sound == track.SoundName && next.Loudness() == track.Volume {
+		} else if next, ok := nextTracks[track.Name]; ok && next.End != script.EndExit && next.Sound == track.SoundName && next.Loudness() == track.Volume {
 			track.OmitFadeOut = true
 		}
 	}

@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -122,5 +126,53 @@ func TestAVoiceGoesToItsProvider(test *testing.T) {
 	}
 	if !errors.Is(err, UnknownProvider) {
 		test.Errorf("expected UnknownProvider, got %v", err)
+	}
+}
+
+type _ConcurrentVoiceSynthesizer struct{}
+
+func (_ConcurrentVoiceSynthesizer) SynthesizeVoice(_ context.Context, _ script.Voice, text string) (Spoken, error) {
+	payload := strings.Repeat(text, 256)
+	return Spoken{
+		Clip:            sound.Clip{Audio: []byte(payload), Format: "mp3"},
+		CharacterStarts: []time.Duration{0, 10 * time.Millisecond},
+		Length:          20 * time.Millisecond,
+	}, nil
+}
+
+func TestVoiceCacheHandlesConcurrentReadsAndWritesAtomically(test *testing.T) {
+	directory := test.TempDir()
+	cached := Cached{VoiceSynthesizer: _ConcurrentVoiceSynthesizer{}, Directory: directory}
+	expectedAudio := strings.Repeat("Tere.", 256)
+	var group sync.WaitGroup
+	errs := make(chan error, 64)
+	for range 16 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for range 4 {
+				spoken, err := cached.SynthesizeVoice(test.Context(), mascot, "Tere.")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if spoken.Format != "mp3" || string(spoken.Audio) != expectedAudio || spoken.Length != 20*time.Millisecond {
+					errs <- fmt.Errorf("corrupt spoken: format=%q audioLen=%d length=%s", spoken.Format, len(spoken.Audio), spoken.Length)
+					return
+				}
+			}
+		}()
+	}
+	group.Wait()
+	close(errs)
+	for err := range errs {
+		test.Fatal(err)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(entries) != 2 {
+		test.Fatalf("expected 2 cache files without leftover temp files, got %d", len(entries))
 	}
 }

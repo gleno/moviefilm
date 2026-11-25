@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gleno/fault"
@@ -48,6 +49,9 @@ func readClip(path string) (Clip, error) {
 	if err != nil {
 		return Clip{}, err
 	}
+	if strings.TrimSpace(string(format)) == "" {
+		return Clip{}, fault.Errorf("sound cache: empty format in %s.format", path)
+	}
 	audio, err := os.ReadFile(path + ".audio")
 	if err != nil {
 		return Clip{}, fault.Wrap(err, "sound cache: reading "+path+".audio")
@@ -59,8 +63,38 @@ func writeClip(path string, clip Clip) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fault.Wrap(err, "sound cache: making the directory")
 	}
-	if err := os.WriteFile(path+".audio", clip.Audio, 0o644); err != nil {
+	if err := writeFileAtomically(path+".audio", clip.Audio); err != nil {
 		return fault.Wrap(err, "sound cache: writing")
 	}
-	return fault.Wrap(os.WriteFile(path+".format", []byte(clip.Format), 0o644), "sound cache: writing")
+	return fault.Wrap(writeFileAtomically(path+".format", []byte(clip.Format)), "sound cache: writing")
+}
+
+func writeFileAtomically(target string, data []byte) error {
+	temporary, err := os.CreateTemp(filepath.Dir(target), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	success := false
+	defer func() {
+		if !success {
+			os.Remove(temporaryPath)
+		}
+	}()
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Chmod(0o644); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, target); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }

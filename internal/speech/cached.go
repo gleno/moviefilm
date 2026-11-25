@@ -86,12 +86,42 @@ func writeSpoken(path string, spoken Spoken) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fault.Wrap(err, "voice cache: making the directory")
 	}
-	if err := os.WriteFile(path+".audio", spoken.Audio, 0o644); err != nil {
+	if err := writeFileAtomically(path+".audio", spoken.Audio); err != nil {
 		return fault.Wrap(err, "voice cache: writing")
 	}
 	written, err := json.Marshal(makeCachedSpoken(spoken))
 	if err != nil {
 		return fault.Wrap(err, "voice cache: writing")
 	}
-	return fault.Wrap(os.WriteFile(path+".json", written, 0o644), "voice cache: writing")
+	return fault.Wrap(writeFileAtomically(path+".json", written), "voice cache: writing")
+}
+
+func writeFileAtomically(target string, data []byte) error {
+	temporary, err := os.CreateTemp(filepath.Dir(target), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	success := false
+	defer func() {
+		if !success {
+			os.Remove(temporaryPath)
+		}
+	}()
+	if _, err := temporary.Write(data); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Chmod(0o644); err != nil {
+		temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(temporaryPath, target); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }

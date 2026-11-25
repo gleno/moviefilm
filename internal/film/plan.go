@@ -339,6 +339,11 @@ func (group _SpokenGroup) stretchOver(spoken speech.Spoken, loaded script.Script
 			}
 		}
 	}
+	for _, stepPlay := range stretch.Steps {
+		if len(stepPlay.Branches) > 0 {
+			stretch.Length = max(stretch.Length, stepPlay.At+maxBranchesLength(stepPlay.Branches, loaded))
+		}
+	}
 	return stretch, nil
 }
 

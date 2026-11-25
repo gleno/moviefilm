@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 
 	"github.com/gleno/fault"
 
@@ -16,9 +17,26 @@ type _Ffmpeg struct{}
 
 func NewFilmAssembler() film.FilmAssembler { return _Ffmpeg{} }
 
-func makeCommand(ctx context.Context, arguments ...string) (*exec.Cmd, *bytes.Buffer) {
+type _LockedBuffer struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (locked *_LockedBuffer) Write(data []byte) (int, error) {
+	locked.mutex.Lock()
+	defer locked.mutex.Unlock()
+	return locked.buffer.Write(data)
+}
+
+func (locked *_LockedBuffer) String() string {
+	locked.mutex.Lock()
+	defer locked.mutex.Unlock()
+	return locked.buffer.String()
+}
+
+func makeCommand(ctx context.Context, arguments ...string) (*exec.Cmd, *_LockedBuffer) {
 	command := exec.CommandContext(ctx, "ffmpeg", append([]string{"-y", "-loglevel", "error"}, arguments...)...)
-	complaints := &bytes.Buffer{}
+	complaints := &_LockedBuffer{}
 	command.Stderr = complaints
 	return command, complaints
 }
