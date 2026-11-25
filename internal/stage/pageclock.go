@@ -43,10 +43,11 @@ func (stage *Stage) startPageClocks() error {
 }
 
 func (stage *Stage) holdPageClocks() error {
-	return stage.inEveryFrame(nil, holdPageClock)
+	_, err := stage.inEveryFrame(nil, holdPageClock)
+	return err
 }
 
-func (stage *Stage) stepPageClocks(by time.Duration, cut <-chan struct{}) error {
+func (stage *Stage) stepPageClocks(by time.Duration, cut <-chan struct{}) (bool, error) {
 	return stage.inEveryFrame(cut, stepHeldPageClock, float64(by)/float64(time.Millisecond))
 }
 
@@ -64,18 +65,27 @@ func (stage *Stage) finishStageAnimations() error {
 }
 
 func (stage *Stage) letPageClocksLive() error {
-	return stage.inEveryFrame(nil, livePageClock)
+	_, err := stage.inEveryFrame(nil, livePageClock)
+	return err
 }
 
-func (stage *Stage) inEveryFrame(cut <-chan struct{}, function string, arguments ...any) error {
+func (stage *Stage) inEveryFrame(cut <-chan struct{}, function string, arguments ...any) (bool, error) {
+	if isCut(cut) {
+		return true, nil
+	}
 	main := stage.page.MainFrame()
 	frames := stage.page.Frames()
 	mainAnswered := make(chan error, 1)
 	answered := make(chan struct{}, len(frames))
+	sawMain := false
 	for _, frame := range frames {
+		isMain := !sawMain && frame == main
+		if isMain {
+			sawMain = true
+		}
 		go func() {
 			_, err := frame.Evaluate(function, arguments...)
-			if frame == main {
+			if isMain {
 				mainAnswered <- err
 			}
 			answered <- struct{}{}
@@ -85,8 +95,23 @@ func (stage *Stage) inEveryFrame(cut <-chan struct{}, function string, arguments
 		select {
 		case <-answered:
 		case <-cut:
-			return nil
+			return true, nil
 		}
 	}
-	return fault.Wrap(<-mainAnswered, "stage: moving the page clock")
+	if isCut(cut) {
+		return true, nil
+	}
+	if !sawMain {
+		return false, nil
+	}
+	return false, fault.Wrap(<-mainAnswered, "stage: moving the page clock")
+}
+
+func isCut(cut <-chan struct{}) bool {
+	select {
+	case <-cut:
+		return true
+	default:
+		return false
+	}
 }

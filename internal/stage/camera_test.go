@@ -2,6 +2,8 @@ package stage
 
 import (
 	"context"
+	"encoding/base64"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -121,5 +123,199 @@ func TestEndingACameraTwiceTellsTheSameLength(test *testing.T) {
 
 	if firstErr != nil || secondErr != nil || firstLength != secondLength || firstLength < 100*time.Millisecond {
 		test.Errorf("two ends told %s (%v) and %s (%v)", firstLength, firstErr, secondLength, secondErr)
+	}
+}
+
+type _StubFrame struct {
+	playwright.Frame
+	evaluate func(expression string, arguments ...any) (any, error)
+}
+
+func (frame *_StubFrame) Evaluate(expression string, arguments ...any) (any, error) {
+	if frame.evaluate == nil {
+		return nil, nil
+	}
+	return frame.evaluate(expression, arguments...)
+}
+
+type _StubPage struct {
+	playwright.Page
+	main   playwright.Frame
+	frames []playwright.Frame
+}
+
+func (page *_StubPage) MainFrame() playwright.Frame { return page.main }
+func (page *_StubPage) Frames() []playwright.Frame  { return page.frames }
+
+type _StubDevtools struct {
+	playwright.CDPSession
+	shot string
+}
+
+func (devtools *_StubDevtools) Send(method string, parameters map[string]any) (any, error) {
+	return map[string]any{"data": devtools.shot}, nil
+}
+
+func TestCutPageClockStepReportsStoppedWithoutEvaluatingFrames(test *testing.T) {
+	var calls atomic.Int32
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		calls.Add(1)
+		return nil, nil
+	}}
+	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
+	cut := make(chan struct{})
+	close(cut)
+
+	stopped, err := stage.stepPageClocks(20*time.Millisecond, cut)
+	if err != nil || !stopped {
+		test.Fatalf("stepPageClocks on a cut camera returned stopped=%v err=%v", stopped, err)
+	}
+	if calls.Load() != 0 {
+		test.Errorf("stepPageClocks evaluated %d frames after cut", calls.Load())
+	}
+
+	clock := newFrameClock(50)
+	camera := &_Camera{stage: stage, clock: clock, cut: cut}
+	if err := camera.film(); err != nil {
+		test.Fatalf("camera.film on a cut camera failed: %v", err)
+	}
+	if clock.length() != 0 {
+		test.Errorf("a cut camera advanced the film clock to %s", clock.length())
+	}
+	if calls.Load() != 0 {
+		test.Errorf("a cut camera evaluated %d frames", calls.Load())
+	}
+}
+
+func TestCutPageClockStepMidFlightReportsStopped(test *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	test.Cleanup(func() { close(release) })
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		close(started)
+		<-release
+		return nil, nil
+	}}
+	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
+	cut := make(chan struct{})
+
+	type _StepAnswer struct {
+		stopped bool
+		err     error
+	}
+	answered := make(chan _StepAnswer, 1)
+	go func() {
+		stopped, err := stage.stepPageClocks(20*time.Millisecond, cut)
+		answered <- _StepAnswer{stopped: stopped, err: err}
+	}()
+
+	<-started
+	close(cut)
+
+	select {
+	case answer := <-answered:
+		if answer.err != nil || !answer.stopped {
+			test.Errorf("mid-flight cut returned stopped=%v err=%v", answer.stopped, answer.err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("stepPageClocks did not stop when cut mid-flight")
+	}
+}
+
+func TestCameraCutMidStepDoesNotAdvanceClockBeyondCapturedFrames(test *testing.T) {
+	var stepCalls atomic.Int32
+	midStep := make(chan struct{})
+	release := make(chan struct{})
+	test.Cleanup(func() { close(release) })
+
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		if expression == stepHeldPageClock && stepCalls.Add(1) == 2 {
+			close(midStep)
+			<-release
+		}
+		return nil, nil
+	}}
+	stage := &Stage{
+		page:     &_StubPage{main: main, frames: []playwright.Frame{main}},
+		devtools: &_StubDevtools{shot: base64.StdEncoding.EncodeToString([]byte{1})},
+	}
+	clock := newFrameClock(50)
+	recorded := &_RecordedPicture{}
+	camera, err := stage.startFilming(clock, recorded, nil, true, func(error) {})
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	select {
+	case <-midStep:
+	case <-time.After(2 * time.Second):
+		test.Fatal("the camera never entered the second clock step")
+	}
+
+	length, err := camera.end()
+	if err != nil {
+		test.Fatalf("camera.end failed: %v", err)
+	}
+
+	expectedLength := film.FrameRate(50).LengthOf(1)
+	if length != expectedLength {
+		test.Errorf("camera cut mid-step reported length %s, want %s", length, expectedLength)
+	}
+	recorded.lock.Lock()
+	frames := append([]film.Frame(nil), recorded.frames...)
+	recorded.lock.Unlock()
+	if len(frames) != 3 {
+		test.Fatalf("camera recorded %d frames at %v, want 3", len(frames), atsOf(frames))
+	}
+	if frames[0].At != 0 || frames[1].At != expectedLength || frames[2].At != expectedLength {
+		test.Errorf("camera placed frames at %v, want [0s %s %s]", atsOf(frames), expectedLength, expectedLength)
+	}
+}
+
+func TestCameraInEveryFrameWithoutMainFrameDoesNotDeadlock(test *testing.T) {
+	var childCalls atomic.Int32
+	main := &_StubFrame{}
+	child := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		childCalls.Add(1)
+		return nil, nil
+	}}
+
+	stageWithoutMain := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{child}}}
+	done := make(chan error, 1)
+	go func() {
+		stopped, err := stageWithoutMain.inEveryFrame(nil, holdPageClock)
+		if stopped {
+			test.Errorf("inEveryFrame with nil cut reported stopped")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			test.Errorf("inEveryFrame without main frame failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("inEveryFrame deadlocked when main frame was absent")
+	}
+	if childCalls.Load() != 1 {
+		test.Errorf("child frame was evaluated %d times, want 1", childCalls.Load())
+	}
+
+	stageEmpty := &Stage{page: &_StubPage{main: main}}
+	emptyDone := make(chan error, 1)
+	go func() {
+		stopped, err := stageEmpty.inEveryFrame(nil, holdPageClock)
+		if stopped {
+			test.Errorf("inEveryFrame on empty frames reported stopped")
+		}
+		emptyDone <- err
+	}()
+	select {
+	case err := <-emptyDone:
+		if err != nil {
+			test.Errorf("inEveryFrame on empty frames failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("inEveryFrame deadlocked on empty frames")
 	}
 }

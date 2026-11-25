@@ -102,20 +102,23 @@ func (camera *_Camera) open() error {
 func (camera *_Camera) film() error {
 	frameRate := camera.clock.frameRate
 	for frame := 1; ; frame++ {
+		if isCut(camera.cut) {
+			return nil
+		}
 		due := time.Now().Add(frameRate.LengthOf(1))
-		if err := camera.stage.stepPageClocks(frameRate.LengthOf(frame)-frameRate.LengthOf(frame-1), camera.cut); err != nil {
+		stopped, err := camera.stage.stepPageClocks(frameRate.LengthOf(frame)-frameRate.LengthOf(frame-1), camera.cut)
+		if err != nil {
 			return err
+		}
+		if stopped {
+			return nil
 		}
 		camera.clock.step()
 		if !camera.fast && !camera.awaits(due) {
 			return nil
 		}
-		if camera.fast {
-			select {
-			case <-camera.cut:
-				return nil
-			default:
-			}
+		if camera.fast && isCut(camera.cut) {
+			return nil
 		}
 		if err := camera.takeFrame(); err != nil {
 			return err
@@ -136,10 +139,8 @@ func (camera *_Camera) takeFrame() error {
 }
 
 func (camera *_Camera) awaits(due time.Time) bool {
-	select {
-	case <-camera.cut:
+	if isCut(camera.cut) {
 		return false
-	default:
 	}
 	timer := time.NewTimer(time.Until(due))
 	defer timer.Stop()
