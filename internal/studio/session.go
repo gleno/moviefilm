@@ -61,6 +61,8 @@ type _Session struct {
 	turn         sync.Mutex
 	opening      Opening
 	root         context.Context
+	showRoot     context.Context
+	cancelShows  context.CancelCauseFunc
 	stage        *stage.Stage
 	clock        *_Clock
 	situation    *_Situation
@@ -71,6 +73,13 @@ type _Session struct {
 	stopWatching func() error
 }
 
+func (session *_Session) showParent() context.Context {
+	if session.showRoot != nil {
+		return session.showRoot
+	}
+	return session.root
+}
+
 func (session *_Session) settle() {
 	if session.sources.isStale() {
 		session.reload()
@@ -78,6 +87,7 @@ func (session *_Session) settle() {
 }
 
 func (session *_Session) reload() {
+	clear(session.filmedScenes)
 	sources := _Sources{paths: session.sources.paths, fingerprint: fingerprintOf(session.sources.paths)}
 	show, err := session.rehearse(&sources)
 	session.sources = sources
@@ -108,7 +118,7 @@ func (session *_Session) rehearse(sources *_Sources) (*_Show, error) {
 	}
 	sources.watch(templateFiles)
 	show := &_Show{loaded: loaded}
-	show.ctx = ioc.WithProvided(session.opening.Provide(session.root, loaded), ioc.As[film.PlayClock](session.clock))
+	show.ctx = ioc.WithProvided(session.opening.Provide(session.showParent(), loaded), ioc.As[film.PlayClock](session.clock))
 
 	session.announce("making the voices and the sounds")
 	plannedScenes, err := film.Plan(show.ctx)
@@ -152,8 +162,12 @@ func (session *_Session) setUpOnce(ctx context.Context) error {
 	}
 	session.stopSetup = stop
 	context.AfterFunc(served, func() {
+		cause := context.Cause(served)
+		if session.cancelShows != nil {
+			session.cancelShows(cause)
+		}
 		act(session, func(session *_Session) {
-			session.situation.enter(_Broken{_Place: session.situation.place(), problem: context.Cause(served).Error()})
+			session.situation.enter(_Broken{_Place: session.situation.place(), problem: cause.Error()})
 		})
 	})
 	return nil
@@ -195,15 +209,14 @@ func (session *_Session) perform(show *_Show, from film.ResolvedPoint) {
 }
 
 func (session *_Session) play() error {
-	status := session.situation.state().Status
-	if status == endedStatus || status == brokenStatus || status == showingStatus {
-		place := session.situation.place()
+	state, place := session.situation.snapshot()
+	if state.Status == endedStatus || state.Status == brokenStatus || state.Status == showingStatus {
 		beat := place.at.Beat
 		pos := film.Position{}
 		if place.at.Scene < len(place.show.beats) && beat < len(place.show.beats[place.at.Scene]) {
 			pos = place.show.beats[place.at.Scene][beat]
 		}
-		if status == endedStatus || status == brokenStatus {
+		if state.Status == endedStatus || state.Status == brokenStatus {
 			place.at = place.show.clamp(Position{})
 			pos = film.Position{}
 		}
@@ -220,9 +233,9 @@ func (session *_Session) pause() {
 }
 
 func (session *_Session) gotoAddress(ctx context.Context, written string, play bool) error {
-	place := session.situation.place()
-	if problem := session.situation.state().Problem; problem != "" {
-		return fault.Errorf("%s", problem)
+	state, place := session.situation.snapshot()
+	if state.Problem != "" {
+		return fault.Errorf("%s", state.Problem)
 	}
 	resolved, err := place.show.resolveAddress(written)
 	if err != nil {
@@ -241,14 +254,14 @@ func (session *_Session) gotoAddress(ctx context.Context, written string, play b
 }
 
 func (session *_Session) awaitStillness(ctx context.Context) {
-	session.situation.now().awaitStillness(ctx)
+	session.situation.awaitStillness(ctx)
 }
 
 func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotResult, error) {
-	if problem := session.situation.state().Problem; problem != "" {
-		return ShotResult{}, fault.Errorf("%s", problem)
+	state, place := session.situation.snapshot()
+	if state.Problem != "" {
+		return ShotResult{}, fault.Errorf("%s", state.Problem)
 	}
-	place := session.situation.place()
 	show := place.show
 
 	if request.Template != "" {
@@ -277,14 +290,14 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 		if err != nil {
 			return ShotResult{}, err
 		}
-		plannedRange, err := session.planRangeForShow(show, chosen)
+		plannedRange, err := session.planRangeForShow(show, place, chosen)
 		if err != nil {
 			return ShotResult{}, err
 		}
+		session.situation.enter(_Showing{_Place: place})
 		if err := session.stopWatchingStage(); err != nil {
 			return ShotResult{}, err
 		}
-		session.situation.enter(_Showing{_Place: place})
 		frames, report, err := session.stage.CaptureVirtualRange(show.ctx, plannedRange, every)
 		watchErr := session.watchStage()
 		if err := fault.Coalesce(err, watchErr); err != nil {
@@ -303,10 +316,10 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 			shot, report, err := session.stage.ShotWithAudit()
 			return ShotResult{Jpeg: shot, At: request.At, Report: report}, err
 		}
+		session.situation.enter(_Showing{_Place: _Place{show: show, at: show.clamp(Position{Scene: resolved.SceneIndex, Beat: show.nearestBeat(resolved.SceneIndex, resolved.Position)})}})
 		if err := session.stopWatchingStage(); err != nil {
 			return ShotResult{}, err
 		}
-		session.situation.enter(_Showing{_Place: _Place{show: show, at: show.clamp(Position{Scene: resolved.SceneIndex, Beat: show.nearestBeat(resolved.SceneIndex, resolved.Position)})}})
 		hurry := film.BuildHurryScenes(show.loaded, resolved.SceneIndex)
 		target := show.plannedScenes[resolved.SceneIndex].ScenePlay
 		target.From = resolved.Position
@@ -328,10 +341,10 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 }
 
 func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (Filmed, error) {
-	if problem := session.situation.state().Problem; problem != "" {
-		return Filmed{}, fault.Errorf("%s", problem)
+	state, place := session.situation.snapshot()
+	if state.Problem != "" {
+		return Filmed{}, fault.Errorf("%s", state.Problem)
 	}
-	place := session.situation.place()
 	show := place.show
 
 	loaded := show.loaded
@@ -353,7 +366,15 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (Fi
 		loaded.Moviefilm = updated
 	}
 
-	filmCtx := ioc.WithProvided(session.opening.Provide(ctx, loaded), ioc.As[film.ScenePlayer](session.stage))
+	filmBase, cancelFilm := context.WithCancelCause(ctx)
+	defer cancelFilm(nil)
+	if parent := session.showParent(); parent != nil {
+		stopWatchParent := context.AfterFunc(parent, func() {
+			cancelFilm(context.Cause(parent))
+		})
+		defer stopWatchParent()
+	}
+	filmCtx := ioc.WithProvided(session.opening.Provide(filmBase, loaded), ioc.As[film.ScenePlayer](session.stage))
 
 	var plannedRange film.PlannedRange
 	var err error
@@ -364,7 +385,7 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (Fi
 		if parseErr != nil {
 			return Filmed{}, parseErr
 		}
-		plannedRange, err = session.planRangeForContext(filmCtx, loaded, show, chosen)
+		plannedRange, err = session.planRangeForContext(filmCtx, loaded, show, place, chosen)
 	}
 	if err != nil {
 		return Filmed{}, err
@@ -383,9 +404,6 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (Fi
 		}
 	}
 
-	if err := session.stopWatchingStage(); err != nil {
-		return Filmed{}, err
-	}
 	firstScene := plannedRange.Scenes[0].SceneIndex
 	filmingPlace := _Place{show: show, at: show.clamp(Position{Scene: firstScene})}
 	session.situation.enter(_Filming{_Place: filmingPlace})
@@ -393,6 +411,9 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (Fi
 		lastScene := plannedRange.Scenes[len(plannedRange.Scenes)-1].SceneIndex
 		session.situation.enter(_Showing{_Place: _Place{show: show, at: show.clamp(Position{Scene: lastScene})}})
 	}()
+	if err := session.stopWatchingStage(); err != nil {
+		return Filmed{}, err
+	}
 
 	if request.Density > 0 && request.Density != show.loaded.Moviefilm.PixelDensity() {
 		if _, err := session.stage.Load(filmCtx); err != nil {
@@ -471,13 +492,12 @@ func (session *_Session) assemble(ctx context.Context, output string) (Assembled
 	return Assembled{Path: output, Scenes: scenes}, nil
 }
 
-func (session *_Session) planRangeForShow(show *_Show, chosen script.Range) (film.PlannedRange, error) {
-	return session.planRangeForContext(show.ctx, show.loaded, show, chosen)
+func (session *_Session) planRangeForShow(show *_Show, place _Place, chosen script.Range) (film.PlannedRange, error) {
+	return session.planRangeForContext(show.ctx, show.loaded, show, place, chosen)
 }
 
-func (session *_Session) planRangeForContext(ctx context.Context, loaded script.Script, show *_Show, chosen script.Range) (film.PlannedRange, error) {
+func (session *_Session) planRangeForContext(ctx context.Context, loaded script.Script, show *_Show, place _Place, chosen script.Range) (film.PlannedRange, error) {
 	if chosen.From != nil && chosen.From.HasAnchor && chosen.From.Anchor == "here" {
-		place := session.situation.place()
 		beat := place.at.Beat
 		pos := film.Position{}
 		if place.at.Scene < len(show.beats) && beat < len(show.beats[place.at.Scene]) {
@@ -496,9 +516,9 @@ func (session *_Session) planRangeForContext(ctx context.Context, loaded script.
 
 func (session *_Session) performStep(ctx context.Context, written string) error {
 	session.awaitStillness(ctx)
-	place := session.situation.place()
-	if problem := session.situation.state().Problem; problem != "" {
-		return fault.Errorf("%s", problem)
+	state, place := session.situation.snapshot()
+	if state.Problem != "" {
+		return fault.Errorf("%s", state.Problem)
 	}
 	step, err := place.show.loaded.ReadStep(ctx, written)
 	if err != nil {
@@ -512,7 +532,7 @@ func (session *_Session) performStep(ctx context.Context, written string) error 
 }
 
 func (session *_Session) close() error {
-	session.situation.now().leave()
+	session.situation.close()
 	watching := session.stopWatchingStage()
 	if session.stopSetup != nil {
 		session.stopSetup()

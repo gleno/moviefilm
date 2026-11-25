@@ -12,18 +12,30 @@ import (
 )
 
 type _Run struct {
-	situation *_Situation
-	stage     *stage.Stage
-	clock     *_Clock
-	show      *_Show
-	cancel    context.CancelFunc
-	done      chan struct{}
+	situation  *_Situation
+	stage      *stage.Stage
+	clock      *_Clock
+	show       *_Show
+	generation uint64
+	cancel     context.CancelFunc
+	done       chan struct{}
 
 	at           Position
 	startPoint   film.ResolvedPoint
 	problem      string
+	ended        bool
 	playing      *_PlayingStretch
 	activeTracks map[string]*film.Track
+}
+
+type _RunSnapshot struct {
+	show    *_Show
+	clock   *_Clock
+	done    <-chan struct{}
+	at      Position
+	problem string
+	ended   bool
+	playing *_PlayingStretch
 }
 
 type _PlayingStretch struct {
@@ -32,46 +44,61 @@ type _PlayingStretch struct {
 	started time.Time
 }
 
-func (run *_Run) place() _Place { return _Place{show: run.show, at: run.at} }
+func (run *_Run) capture() _Snapshot {
+	return _RunSnapshot{
+		show:    run.show,
+		clock:   run.clock,
+		done:    run.done,
+		at:      run.at,
+		problem: run.problem,
+		ended:   run.ended,
+		playing: run.playing,
+	}
+}
+
+func (snapshot _RunSnapshot) place() _Place { return _Place{show: snapshot.show, at: snapshot.at} }
 
 const onItsWayNote = "going to the beat"
 
-func (run *_Run) report() State {
+func (snapshot _RunSnapshot) report() State {
 	status, note := playingStatus, ""
 	switch {
-	case run.problem != "":
+	case snapshot.problem != "":
 		status = brokenStatus
-	case run.hasEnded():
+	case snapshot.ended || snapshot.hasEnded():
 		status = endedStatus
-	case run.playing == nil:
+	case snapshot.playing == nil:
 		status, note = loadingStatus, onItsWayNote
-	case run.clock.paused():
+	case snapshot.clock.paused():
 		status = pausedStatus
 	}
-	state := run.place().stateAs(status)
-	state.Problem, state.Note = run.problem, note
+	state := snapshot.place().stateAs(status)
+	state.Problem, state.Note = snapshot.problem, note
 	return state
 }
 
-func (run *_Run) hasEnded() bool {
+func (snapshot _RunSnapshot) hasEnded() bool {
+	if snapshot.done == nil {
+		return false
+	}
 	select {
-	case <-run.done:
+	case <-snapshot.done:
 		return true
 	default:
 		return false
 	}
 }
 
-func (run *_Run) sounding() []Event {
-	playing := run.playing
+func (snapshot _RunSnapshot) sounding() []Event {
+	playing := snapshot.playing
 	if playing == nil {
 		return nil
 	}
 	var sounding []Event
-	for _, track := range run.show.plannedScenes[playing.scene].Tracks {
-		sounding = append(sounding, trackEventOf(run.show, playing.scene, *track))
+	for _, track := range snapshot.show.plannedScenes[playing.scene].Tracks {
+		sounding = append(sounding, trackEventOf(snapshot.show, playing.scene, *track))
 	}
-	return append(sounding, run.show.heardFrom(*playing, run.clock.Now().Sub(playing.started))...)
+	return append(sounding, snapshot.show.heardFrom(*playing, snapshot.clock.Now().Sub(playing.started))...)
 }
 
 func (run *_Run) awaitStillness(ctx context.Context) {
@@ -87,21 +114,19 @@ func (run *_Run) leave() {
 }
 
 func (run *_Run) perform(ctx context.Context) {
+	defer close(run.done)
 	err := run.performFrom(ctx, run.startPoint)
 	if ctx.Err() != nil {
-		close(run.done)
 		return
 	}
+	problem := ""
 	if err != nil {
 		run.endAllTracks()
+		problem = err.Error()
 	}
-	run.situation.lock.Lock()
-	if err != nil {
-		run.problem = err.Error()
+	if run.situation.finishRun(run.generation, problem) {
+		run.situation.publishFor(run.generation)
 	}
-	close(run.done)
-	run.situation.lock.Unlock()
-	run.situation.publish()
 }
 
 func (run *_Run) performFrom(ctx context.Context, from film.ResolvedPoint) error {
@@ -148,9 +173,8 @@ func (run *_Run) follow(sceneIndex int, moment film.Moment) {
 		if sceneIndex != run.startPoint.SceneIndex {
 			beat = 0
 		}
-		run.situation.lock.Lock()
-		run.at = run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
-		run.situation.lock.Unlock()
+		at := run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
+		run.situation.updateRun(run.generation, _RunUpdate{at: &at})
 	case film.StretchStarted:
 		playing := _PlayingStretch{scene: sceneIndex, stretch: moment.Position.Stretch, started: moment.At}
 		var skipped time.Duration
@@ -158,24 +182,22 @@ func (run *_Run) follow(sceneIndex int, moment film.Moment) {
 		if moment.Position.Step < len(steps) {
 			skipped = steps[moment.Position.Step].At
 		}
-		run.situation.lock.Lock()
-		run.playing = &playing
-		for _, event := range run.show.heardFrom(playing, skipped) {
-			run.situation.audience.tell(event)
+		heard := run.show.heardFrom(playing, skipped)
+		if run.situation.updateRun(run.generation, _RunUpdate{playing: &playing}) {
+			run.situation.tellFor(run.generation, heard...)
+			run.situation.publishFor(run.generation)
 		}
-		run.situation.lock.Unlock()
-		run.situation.publish()
 	case film.StepStarted:
 		if beat, isBeat := run.show.beatOf(sceneIndex, moment.Position); isBeat {
-			run.situation.lock.Lock()
-			run.at = run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
-			run.situation.lock.Unlock()
-			run.situation.publish()
+			at := run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
+			if run.situation.updateRun(run.generation, _RunUpdate{at: &at}) {
+				run.situation.publishFor(run.generation)
+			}
 		}
 	case film.ActionSounded:
 		event := eventOf(plannedScene.CueOf(moment.SoundCue))
 		event.Kind, event.Delay = soundEvent, max(0, moment.At.Sub(run.clock.Now())).Seconds()
-		run.situation.audience.tell(event)
+		run.situation.tellFor(run.generation, event)
 	}
 }
 
@@ -187,25 +209,29 @@ func (run *_Run) syncTracks(sceneIndex int) {
 	for _, track := range run.show.plannedScenes[sceneIndex].Tracks {
 		nextByName[track.Name] = track
 	}
+	var events []Event
 	for name, active := range run.activeTracks {
 		if nextByName[name] != active {
-			run.situation.audience.tell(Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
+			events = append(events, Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
 			delete(run.activeTracks, name)
 		}
 	}
 	for _, track := range run.show.plannedScenes[sceneIndex].Tracks {
 		if run.activeTracks[track.Name] != track {
 			run.activeTracks[track.Name] = track
-			run.situation.audience.tell(trackEventOf(run.show, sceneIndex, *track))
+			events = append(events, trackEventOf(run.show, sceneIndex, *track))
 		}
 	}
+	run.situation.tellFor(run.generation, events...)
 }
 
 func (run *_Run) endAllTracks() {
+	var events []Event
 	for name, active := range run.activeTracks {
-		run.situation.audience.tell(Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
+		events = append(events, Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
 	}
 	run.activeTracks = nil
+	run.situation.tellFor(run.generation, events...)
 }
 
 func (show *_Show) heardFrom(playing _PlayingStretch, skipped time.Duration) []Event {

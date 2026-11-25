@@ -61,7 +61,9 @@ func (studio *Studio) reloadWhenSourcesChange(ctx context.Context) {
 		watcher.Close()
 		return
 	}
+	studio.watcherWait.Add(1)
 	go func() {
+		defer studio.watcherWait.Done()
 		defer watcher.Close()
 		for awaitChangeThenQuiet(ctx, watcher) && settleAndWatch() {
 		}
@@ -69,19 +71,45 @@ func (studio *Studio) reloadWhenSourcesChange(ctx context.Context) {
 }
 
 func awaitChangeThenQuiet(ctx context.Context, watcher *fsnotify.Watcher) bool {
-	select {
-	case <-watcher.Events:
-	case <-ctx.Done():
+	if !awaitFirstChange(ctx, watcher) {
 		return false
 	}
 	quiet := time.NewTimer(quietBeforeReload)
 	defer quiet.Stop()
 	for {
 		select {
-		case <-watcher.Events:
+		case _, isOpen := <-watcher.Events:
+			if !isOpen {
+				return false
+			}
 			quiet.Reset(quietBeforeReload)
+		case err, isOpen := <-watcher.Errors:
+			if !isOpen {
+				return false
+			}
+			if err != nil {
+				log.Printf("studio: watching files: %v", err)
+			}
 		case <-quiet.C:
 			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+func awaitFirstChange(ctx context.Context, watcher *fsnotify.Watcher) bool {
+	for {
+		select {
+		case _, isOpen := <-watcher.Events:
+			return isOpen
+		case err, isOpen := <-watcher.Errors:
+			if !isOpen {
+				return false
+			}
+			if err != nil {
+				log.Printf("studio: watching files: %v", err)
+			}
 		case <-ctx.Done():
 			return false
 		}

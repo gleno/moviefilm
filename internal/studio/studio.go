@@ -2,6 +2,7 @@ package studio
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/gleno/fault"
@@ -31,9 +32,10 @@ type Opening struct {
 }
 
 type Studio struct {
-	session   *_Session
-	situation *_Situation
-	close     context.CancelFunc
+	session     *_Session
+	situation   *_Situation
+	close       context.CancelFunc
+	watcherWait sync.WaitGroup
 }
 
 func Open(ctx context.Context, opening Opening) (*Studio, error) {
@@ -43,11 +45,14 @@ func Open(ctx context.Context, opening Opening) (*Studio, error) {
 		close()
 		return nil, err
 	}
+	showRoot, cancelShows := context.WithCancelCause(ctx)
 	situation := newSituation()
 	studio := &Studio{
 		session: &_Session{
 			opening:      opening,
 			root:         ctx,
+			showRoot:     showRoot,
+			cancelShows:  cancelShows,
 			stage:        opened,
 			clock:        newPausedClock(),
 			situation:    situation,
@@ -65,8 +70,10 @@ func Open(ctx context.Context, opening Opening) (*Studio, error) {
 func (studio *Studio) Close() error {
 	studio.close()
 	studio.session.turn.Lock()
-	defer studio.session.turn.Unlock()
-	return studio.session.close()
+	err := studio.session.close()
+	studio.session.turn.Unlock()
+	studio.watcherWait.Wait()
+	return err
 }
 
 func take[Answer any](session *_Session, command func(*_Session) (Answer, error)) (Answer, error) {
