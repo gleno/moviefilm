@@ -20,6 +20,7 @@ import (
 type Cached struct {
 	VoiceSynthesizer VoiceSynthesizer
 	Directory        string
+	ReadOnly         bool
 }
 
 type _CachedSpoken struct {
@@ -53,6 +54,9 @@ func (cached Cached) SynthesizeVoice(ctx context.Context, voice script.Voice, te
 	spoken, err = cached.VoiceSynthesizer.SynthesizeVoice(ctx, voice, text)
 	if err != nil {
 		return Spoken{}, err
+	}
+	if cached.ReadOnly {
+		return spoken, nil
 	}
 	return spoken, writeSpoken(path, spoken)
 }

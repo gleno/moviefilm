@@ -38,25 +38,31 @@ templates:
       slow: boolean?
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 60
   captions: {burn: false, file: false}
-  screens:
-    - template:
-        name: meter
-        steps:
-          - linger: 1500ms
-    - browser:
-        start: ${config.app + "/meter"}
-        ready: "#strip"
-        steps:
-          - linger: 1s
-    - template:
-        name: meter
-        args: {slow: true}
-        steps:
-          - linger: 1s
+  scenes:
+    - id: quick
+      layers:
+        - name: meter
+          template: meter
+      steps:
+        - wait: 1500ms
+    - id: app
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/meter"}
+            ready: "#strip"
+      steps:
+        - wait: 1s
+    - id: slow
+      layers:
+        - name: meter
+          template: meter
+          args: {slow: true}
+      steps:
+        - wait: 1s
 `
 
 const meterPage = `<!doctype html><meta charset="utf-8"><style>
@@ -109,10 +115,10 @@ type _Seen struct {
 	picture image.Image
 }
 
-func filmSteadyScreen(test *testing.T, screen int) (film.Played, []_Seen) {
+func filmSteadyScene(test *testing.T, scene int) (film.Played, []_Seen) {
 	test.Helper()
 	opened := openSteadyStage(test)
-	filmed, err := opened.play(opened.plan(test, screen))
+	filmed, err := opened.play(opened.plan(test, scene))
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -188,13 +194,13 @@ func isEveryStep(readings []int, isWanted func(step int) bool) bool {
 const pageClockTicksPerFrame = 240 / steadyFramesPerSecond
 
 const (
-	quickScreen = 0
-	appScreen   = 1
-	slowScreen  = 2
+	quickScene = 0
+	appScene   = 1
+	slowScene  = 2
 )
 
 func TestEveryFilmedFrameShowsThePageOneFrameLaterThanTheLast(test *testing.T) {
-	_, seen := filmSteadyScreen(test, quickScreen)
+	_, seen := filmSteadyScene(test, quickScene)
 
 	readings := pageClocksOf(seen)
 
@@ -204,7 +210,7 @@ func TestEveryFilmedFrameShowsThePageOneFrameLaterThanTheLast(test *testing.T) {
 }
 
 func TestAPageThatIsSlowToDrawIsStillFilmedOneFrameAtATime(test *testing.T) {
-	_, seen := filmSteadyScreen(test, slowScreen)
+	_, seen := filmSteadyScene(test, slowScene)
 
 	readings := pageClocksOf(seen)
 
@@ -213,14 +219,14 @@ func TestAPageThatIsSlowToDrawIsStillFilmedOneFrameAtATime(test *testing.T) {
 	}
 }
 
-func TestAFilmedScreenHasOnePictureForEveryFrameOfItsLength(test *testing.T) {
-	played, seen := filmSteadyScreen(test, quickScreen)
+func TestAFilmedSceneHasOnePictureForEveryFrameOfItsLength(test *testing.T) {
+	played, seen := filmSteadyScene(test, quickScene)
 
 	if len(seen) != film.FrameRate(steadyFramesPerSecond).FramesIn(played.Length) {
-		test.Errorf("a screen of %s was filmed in %d pictures", played.Length, len(seen))
+		test.Errorf("a scene of %s was filmed in %d pictures", played.Length, len(seen))
 	}
 	if played.Length < 1500*time.Millisecond || played.Length > 1550*time.Millisecond {
-		test.Errorf("a screen planned for 1.5s was filmed for %s", played.Length)
+		test.Errorf("a scene planned for 1.5s was filmed for %s", played.Length)
 	}
 	for index, one := range seen {
 		if one.at != time.Duration(index)*time.Second/steadyFramesPerSecond {
@@ -230,7 +236,7 @@ func TestAFilmedScreenHasOnePictureForEveryFrameOfItsLength(test *testing.T) {
 }
 
 func TestACssAnimationMovesTheSameDistanceInEveryFilmedFrameOfASlowPage(test *testing.T) {
-	_, seen := filmSteadyScreen(test, slowScreen)
+	_, seen := filmSteadyScene(test, slowScene)
 
 	var lefts []int
 	for _, one := range seen {
@@ -243,7 +249,7 @@ func TestACssAnimationMovesTheSameDistanceInEveryFilmedFrameOfASlowPage(test *te
 }
 
 func TestATimerOfThePageFiresOnTheClockItsAnimationsRunOn(test *testing.T) {
-	_, seen := filmSteadyScreen(test, quickScreen)
+	_, seen := filmSteadyScene(test, quickScene)
 
 	for _, one := range seen {
 		if one.lampIsLit() {
@@ -253,11 +259,11 @@ func TestATimerOfThePageFiresOnTheClockItsAnimationsRunOn(test *testing.T) {
 			return
 		}
 	}
-	test.Error("the timer never fired while the screen was filmed")
+	test.Error("the timer never fired while the scene was filmed")
 }
 
 func TestAPageInTheAppFrameIsFilmedOnTheSameClock(test *testing.T) {
-	_, seen := filmSteadyScreen(test, appScreen)
+	_, seen := filmSteadyScene(test, appScene)
 
 	readings := pageClocksOf(seen)
 
@@ -268,7 +274,7 @@ func TestAPageInTheAppFrameIsFilmedOnTheSameClock(test *testing.T) {
 
 func TestThePageLivesOnWhenTheCameraStops(test *testing.T) {
 	opened := openSteadyStage(test)
-	if _, err := opened.play(opened.plan(test, quickScreen)); err != nil {
+	if _, err := opened.play(opened.plan(test, quickScene)); err != nil {
 		test.Fatal(err)
 	}
 

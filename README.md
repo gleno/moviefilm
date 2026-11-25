@@ -2,11 +2,13 @@
 
 ```sh
 moviefilm check script.jaml
-moviefilm preview script.jaml
-moviefilm control script.jaml
-moviefilm take script.jaml
-moviefilm film --rehearse script.jaml
-moviefilm film script.jaml
+moviefilm shot --at demo_callout script.jaml
+moviefilm shot --only demo_callout..demo_end --every 500ms script.jaml
+moviefilm shot --template callout --size 380x84 --args '{"text":"Hello"}' script.jaml
+moviefilm film --only demo_callout..demo_end --draft script.jaml
+moviefilm film --rehearse -o out/film.mp4 script.jaml
+moviefilm film -o out/film.mp4 script.jaml
+moviefilm studio --open script.jaml
 ```
 
 ## The Script
@@ -23,7 +25,7 @@ setup:                                    # run in order before filming
     ready: "listening on"                 # text found in stdout or stderr
   - cmd: npm run dev
     serve: true
-    ready: ${ (stdout, stderr) => stdout.includes("ready in") }   # both build up; asked again on each new output
+    ready: ${ (stdout, stderr) => stdout.includes("ready in") }
 
 voices:                                   # at most one default
   mascot: {provider: elevenlabs, model: eleven_v4, id: "...", default: true}
@@ -37,6 +39,9 @@ sounds:                                   # made from a description; made again 
     description: calm acoustic guitar, slow, no drums
     duration: 10s
     loop: true                            # made to repeat without a seam
+  sting:
+    description: rising shimmer
+    duration: 1500ms
 
 templates:
   slide:
@@ -53,59 +58,68 @@ templates:
     jsx: mfs/window.tsx
     args:
       title: string?
+  hand:
+    jsx: mfs/hand.tsx                     # custom pointer override ({ args, state, at, over })
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 1920, height: 1080}
   fps: 30
-  captions: {burn: true, file: true}
-  screens:
-    - template:
-        name: slide
-        args: {title: Hello}
-        background: {sound: music, volume: 0.5, fade: {in: 300ms, out: 300ms}}
-        steps:
-          - say: "[excited] Hello, and welcome!"
-            voice: bob
-            linger: 2s
-            state: title
-          - say: "This is what it does."
-            args: {subtitle: A mirror for ideas}
-            state: detail
+  captions: {burn: true, file: true}      # optional template: <name> overrides built-in caption renderer
+  overlays:                               # persistent across scenes; pointer overrides the built-in cursor
+    - name: pointer
+      template: hand
+      show: false
+  audio:                                  # named concurrent tracks inherited by every scene
+    bed: {sound: music, volume: 0.3, fade: {in: 300ms, out: 1s}}
+  scenes:
+    - id: intro
+      layers:                             # ordered bottom-to-top
+        - name: slide
+          template: slide
+          args: {title: Hello}
+          state: title
+      steps:
+        - say: {text: "[excited] Hello, and welcome!", voice: bob}
+        - wait: 2s
+        - anchor: detail
+        - layer: {name: slide, state: detail, args: {subtitle: A mirror for ideas}}
+        - say: "This is what it does."
 
-    - browser:
-        start: ${config.idea}
-        frame:
-          template: {name: window, args: {title: Hello}}
-          selector: "#viewport"
-        ready: "[data-testid=board]"
-        background:
-          sound: music
-          volume: 0.5
-        steps:
-          - say: "The official types the idea <bang:0.5> in plain words."
-            actions:
-              - pointer: {visible: true, selector: "[data-testid=idea-input]"}
-              - emit: {event: click, selector: "[data-testid=idea-input]"}
-                sound: bang:0.3                   # starts when the click starts
-              - emit: {event: type, text: "We extend parental leave by three months."}
-              - emit: {event: key, key: Enter}
-          - say: "The tool turns it <bang:0.5:wait> into a hypothesis."   # the voice stops for the sound
-            linger: 2s
-            actions:
-              - pointer: {visible: true, selector: "[data-testid=box-objective]"}
-              - wait: 5s
-              - wait: {duration: 2s, ready: "[data-testid=box-objective]"}
-              - pointer: {visible: false}
-              - navigate: ${config.base + "/ideas"}
-          - inlay:
-              selector: "[data-testid=box-objective]"
-              size: {width: 420, height: 160}
-              position:
-                popover: {side: above}
-              template:
-                name: callout
-                args: {text: Three clarifying questions}
-                steps:
-                  - say: "It asks at least three questions of substance."
+    - id: demo
+      transition: {kind: dissolve, duration: 400ms}   # cut (default), dissolve, wipe, slide, or {template, duration}
+      audio:
+        swell: {sound: sting, volume: 0.7, end: exit} # ends right when the scene exits; <track>: false mutes inherited tracks
+      layers:
+        - name: frame
+          template: window
+          args: {title: Hello}
+        - name: app
+          browser:
+            url: ${config.idea}
+            ready: "[data-testid=board]"
+          in: "frame #viewport"
+        - name: note
+          template: callout
+          show: false
+          args: {text: Three clarifying questions}
+          place: {size: {width: 420, height: 160}, popover: {of: "app [data-testid=box-objective]", side: above}}
+      steps:
+        - parallel:
+            - say: "The official types the idea <bang:0.5> in plain words."
+            - steps:
+                - layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}
+                - click: "[data-testid=idea-input]"
+                - play: bang:0.3
+                - type: "We extend parental leave by three months."
+                - key: Enter
+        - anchor: objective
+        - parallel:
+            - say: "The tool turns it <bang:0.5:wait> into a hypothesis."
+            - steps:
+                - layer: {name: pointer, at: "app [data-testid=box-objective]", over: 500ms}
+                - wait: {duration: 1s, ready: "[data-testid=box-objective]"}
+                - layer: {name: pointer, show: false}
+        - layer: {name: note, show: true}
+        - say: "It asks at least three questions of substance."
+        - wait: 2s
 ```

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/gleno/fault"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/sound"
 )
 
@@ -27,56 +29,104 @@ type _Soundtrack struct {
 }
 
 type _Layer struct {
-	path      string
-	at        time.Duration
-	volume    float64
-	bedLength time.Duration
-	loops     bool
-	fadeIn    time.Duration
-	fadeOut   time.Duration
+	path        string
+	at          time.Duration
+	volume      float64
+	trimStart   time.Duration
+	trimEnd     time.Duration
+	bedLength   time.Duration
+	startOffset time.Duration
+	loops       bool
+	fadeIn      time.Duration
+	fadeOut     time.Duration
 }
 
-type _BedSpan struct {
-	bed         *film.Bed
+type _TrackSpan struct {
+	track       *film.Track
 	startOffset time.Duration
 	endOffset   time.Duration
 }
 
-func spansUnder(chunks []film.Chunk) []_BedSpan {
-	var spans []_BedSpan
+func spansUnder(chunks []film.Chunk) []_TrackSpan {
+	var spans []_TrackSpan
+	active := map[*film.Track]int{}
 	var started time.Duration
 	for _, chunk := range chunks {
 		ends := started + chunk.Length
-		if chunk.Bed != nil {
-			if last := len(spans) - 1; last >= 0 && spans[last].bed == chunk.Bed && spans[last].endOffset == started {
-				spans[last].endOffset = ends
+		nextActive := map[*film.Track]int{}
+		for _, track := range chunk.Tracks {
+			if track == nil || track.End == script.EndExit {
+				continue
+			}
+			if spanIndex, isOpen := active[track]; isOpen && spans[spanIndex].endOffset == started {
+				spans[spanIndex].endOffset = ends
+				nextActive[track] = spanIndex
 			} else {
-				spans = append(spans, _BedSpan{bed: chunk.Bed, startOffset: started, endOffset: ends})
+				nextActive[track] = len(spans)
+				spans = append(spans, _TrackSpan{track: track, startOffset: started, endOffset: ends})
 			}
 		}
+		active = nextActive
 		started = ends
 	}
 	return spans
 }
 
-func (soundtrack _Soundtrack) layersOf(chunks []film.Chunk) ([]_Layer, error) {
+func (soundtrack _Soundtrack) layersOf(ctx context.Context, chunks []film.Chunk) ([]_Layer, error) {
 	var layers []_Layer
 	var started time.Duration
-	for index, chunk := range chunks {
+	for _, chunk := range chunks {
 		for _, placed := range chunk.PlacedCues {
+			if len(placed.Clip.Audio) == 0 {
+				continue
+			}
+			at := started + placed.At
+			trimStart := placed.TrimStart
 			if placed.At < 0 {
-				return nil, fault.Errorf("ffmpeg: a sound of chunk %d is placed %s before the chunk starts", index, -placed.At)
+				trimStart += -placed.At
+				at = started
 			}
 			path, err := soundtrack.write(placed.Clip, len(layers))
 			if err != nil {
 				return nil, err
 			}
-			layers = append(layers, _Layer{path: path, at: started + placed.At, volume: placed.Volume})
+			layers = append(layers, _Layer{
+				path:      path,
+				at:        at,
+				volume:    placed.Volume,
+				trimStart: trimStart,
+				trimEnd:   placed.TrimEnd,
+			})
+		}
+		for _, track := range chunk.Tracks {
+			if track == nil || track.End != script.EndExit || len(track.Clip.Audio) == 0 {
+				continue
+			}
+			path, err := soundtrack.write(track.Clip, len(layers))
+			if err != nil {
+				return nil, err
+			}
+			clipDuration, err := probeAudioDuration(ctx, path)
+			if err != nil {
+				return nil, err
+			}
+			layer := _Layer{path: path, volume: track.Volume}
+			if clipDuration > chunk.Length {
+				layer.at = started
+				layer.trimStart = clipDuration - chunk.Length
+				layer.trimEnd = clipDuration
+			} else {
+				layer.at = started + (chunk.Length - clipDuration)
+			}
+			layers = append(layers, layer)
 		}
 		started += chunk.Length
 	}
 	for _, span := range spansUnder(chunks) {
-		path, err := soundtrack.write(span.bed.Clip, len(layers))
+		if len(span.track.Clip.Audio) == 0 {
+			continue
+		}
+		path, err := soundtrack.write(span.track.Clip, len(layers))
 		if err != nil {
 			return nil, err
 		}
@@ -85,16 +135,37 @@ func (soundtrack _Soundtrack) layersOf(chunks []film.Chunk) ([]_Layer, error) {
 	return layers, nil
 }
 
-func (span _BedSpan) layerFrom(path string) _Layer {
+func probeAudioDuration(ctx context.Context, path string) (time.Duration, error) {
+	output, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path).Output()
+	if err != nil {
+		return 0, fault.Wrap(err, "ffprobe: reading audio duration")
+	}
+	seconds, err := strconv.ParseFloat(strings.TrimSpace(string(output)), 64)
+	if err != nil {
+		return 0, fault.Wrap(err, "ffprobe: parsing audio duration")
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+func (span _TrackSpan) layerFrom(path string) _Layer {
 	length := span.endOffset - span.startOffset
+	fadeIn := min(time.Duration(span.track.Fade.In), length)
+	if span.track.OmitFadeIn {
+		fadeIn = 0
+	}
+	fadeOut := min(time.Duration(span.track.Fade.Out), length)
+	if span.track.OmitFadeOut {
+		fadeOut = 0
+	}
 	return _Layer{
-		path:      path,
-		at:        span.startOffset,
-		volume:    span.bed.Volume,
-		bedLength: length,
-		loops:     span.bed.Loop,
-		fadeIn:    min(time.Duration(span.bed.Fade.In), length),
-		fadeOut:   min(time.Duration(span.bed.Fade.Out), length),
+		path:        path,
+		at:          span.startOffset,
+		volume:      span.track.Volume,
+		bedLength:   length,
+		startOffset: span.track.StartOffset,
+		loops:       span.track.Loop,
+		fadeIn:      fadeIn,
+		fadeOut:     fadeOut,
 	}
 }
 
@@ -138,8 +209,22 @@ func (layer _Layer) filter() string {
 	if layer.loops {
 		steps = append(steps, "aloop=loop=-1:size=2147483647")
 	}
+	if layer.trimStart > 0 || layer.trimEnd > 0 {
+		var parts []string
+		if layer.trimStart > 0 {
+			parts = append(parts, "start="+secondsOf(layer.trimStart))
+		}
+		if layer.trimEnd > 0 {
+			parts = append(parts, "end="+secondsOf(layer.trimEnd))
+		}
+		steps = append(steps, "atrim="+strings.Join(parts, ":"), "asetpts=PTS-STARTPTS")
+	}
 	if layer.bedLength > 0 {
-		steps = append(steps, "atrim=duration="+secondsOf(layer.bedLength))
+		if layer.startOffset > 0 {
+			steps = append(steps, fmt.Sprintf("atrim=start=%s:duration=%s", secondsOf(layer.startOffset), secondsOf(layer.bedLength)), "asetpts=PTS-STARTPTS")
+		} else {
+			steps = append(steps, "atrim=duration="+secondsOf(layer.bedLength))
+		}
 	}
 	if layer.fadeIn > 0 {
 		steps = append(steps, "afade=t=in:d="+secondsOf(layer.fadeIn))

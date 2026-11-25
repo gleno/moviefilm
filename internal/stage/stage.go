@@ -3,6 +3,7 @@ package stage
 import (
 	"context"
 	"encoding/json/v2"
+	"maps"
 	"net/url"
 	"runtime"
 	"slices"
@@ -18,10 +19,24 @@ import (
 )
 
 const (
-	appName     = "moviefilm-app"
-	changedName = "moviefilmChanged"
-	blankPage   = `<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>`
+	appName        = "moviefilm-app"
+	changedName    = "moviefilmChanged"
+	builtinPointer = "__builtin_pointer__"
+	blankPage      = `<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>`
 )
+
+type _LayerState struct {
+	name      string
+	template  string
+	arguments map[string]any
+	state     string
+	visible   bool
+	mounted   bool
+	place     *script.Place
+	zIndex    int
+	isOverlay bool
+	at        string
+}
 
 type Stage struct {
 	driver   *playwright.Playwright
@@ -30,7 +45,13 @@ type Stage struct {
 	devtools playwright.CDPSession
 	size     script.Size
 	density  float64
+	site     string
+	loaded   bool
 	changed  chan struct{}
+
+	browserLayerName string
+	browserIn        string
+	liveLayers       map[string]*_LayerState
 
 	lock         sync.Mutex
 	pageErrors   []string
@@ -54,7 +75,10 @@ func OpenEmpty(ctx context.Context) (*Stage, error) {
 }
 
 func openAt(ctx context.Context, density float64) (*Stage, error) {
-	stage := &Stage{changed: make(chan struct{}, 1)}
+	stage := &Stage{
+		changed:    make(chan struct{}, 1),
+		liveLayers: map[string]*_LayerState{},
+	}
 	if err := stage.start(density); err != nil {
 		stage.Close()
 		return nil, err
@@ -69,6 +93,9 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkTemplateExports(loaded); err != nil {
+		return nil, err
+	}
 	if err := stage.drawAt(loaded.Moviefilm.PixelDensity()); err != nil {
 		return nil, err
 	}
@@ -76,19 +103,42 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	if err := stage.page.SetViewportSize(stage.size.Width, stage.size.Height); err != nil {
 		return nil, fault.Wrap(err, "stage: sizing the page")
 	}
-	if err := stage.openBlankPageOnTheSiteOf(loaded.Moviefilm.Screens); err != nil {
+	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
+	if err := stage.openBlankPageOnTheSiteOf(loaded.Moviefilm.Scenes); err != nil {
 		return nil, err
 	}
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: starting the templates")
+	}
+	stage.site = site
+	stage.loaded = true
+	stage.liveLayers = map[string]*_LayerState{}
+	return bundle.sources, stage.takePageError()
+}
+
+func (stage *Stage) ReloadTemplates(ctx context.Context) ([]string, error) {
+	loaded := ioc.GetProvided[script.Script](ctx)
+	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
+	if !stage.loaded || stage.density != loaded.Moviefilm.PixelDensity() || stage.size != loaded.Moviefilm.Size || stage.site != site {
+		return stage.Load(ctx)
+	}
+	bundle, err := bundleTemplates(ctx, loaded)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTemplateExports(loaded); err != nil {
+		return nil, err
+	}
+	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
+		return nil, fault.Wrap(err, "stage: hot-reloading templates")
 	}
 	return bundle.sources, stage.takePageError()
 }
 
 const blankPagePath = "/.moviefilm-stage"
 
-func (stage *Stage) openBlankPageOnTheSiteOf(screens []script.Screen) error {
-	site, filmsASite := siteOfTheFirstFilmedPage(screens)
+func (stage *Stage) openBlankPageOnTheSiteOf(scenes []script.Scene) error {
+	site, filmsASite := siteOfTheFirstFilmedPage(scenes)
 	if !filmsASite {
 		return fault.Wrap(stage.page.SetContent(blankPage), "stage: opening the blank page")
 	}
@@ -103,12 +153,13 @@ func (stage *Stage) openBlankPageOnTheSiteOf(screens []script.Screen) error {
 	return fault.Wrapf(err, "stage: opening the blank page on %s", site)
 }
 
-func siteOfTheFirstFilmedPage(screens []script.Screen) (string, bool) {
-	for _, screen := range screens {
-		if screen.Browser == nil || screen.Browser.Start == "" {
+func siteOfTheFirstFilmedPage(scenes []script.Scene) (string, bool) {
+	for _, scene := range scenes {
+		browser := scene.BrowserLayer()
+		if browser == nil || browser.Browser == nil || browser.Browser.Url == "" {
 			continue
 		}
-		start, err := url.Parse(screen.Browser.Start)
+		start, err := url.Parse(browser.Browser.Url)
 		if err != nil || start.Host == "" {
 			return "", false
 		}
@@ -130,6 +181,7 @@ func (stage *Stage) drawAt(density float64) error {
 		return nil
 	}
 	stage.density = 0
+	stage.loaded = false
 	if err := stage.openPageAt(density); err != nil {
 		return err
 	}
@@ -237,11 +289,28 @@ func (stage *Stage) Console() []string {
 	return slices.Clone(stage.consoleLines)
 }
 
-func (stage *Stage) takePageError() error {
+func (stage *Stage) ConsoleErrors() []string {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	var errors []string
+	for _, line := range stage.consoleLines {
+		if strings.HasPrefix(line, "error: ") {
+			errors = append(errors, strings.TrimPrefix(line, "error: "))
+		}
+	}
+	return errors
+}
+
+func (stage *Stage) takePageErrors() []string {
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
 	pageErrors := stage.pageErrors
 	stage.pageErrors = nil
+	return pageErrors
+}
+
+func (stage *Stage) takePageError() error {
+	pageErrors := stage.takePageErrors()
 	if len(pageErrors) == 0 {
 		return nil
 	}
@@ -268,4 +337,14 @@ func asPlainData(arguments []any) (any, error) {
 
 func (stage *Stage) app() playwright.Frame {
 	return stage.page.Frame(playwright.PageFrameOptions{Name: playwright.String(appName)})
+}
+
+func (stage *Stage) cloneLayerState(name string) *_LayerState {
+	existing := stage.liveLayers[name]
+	if existing == nil {
+		return nil
+	}
+	copied := *existing
+	copied.arguments = maps.Clone(existing.arguments)
+	return &copied
 }

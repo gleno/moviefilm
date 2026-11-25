@@ -7,8 +7,9 @@ import (
 	"github.com/gleno/moviefilm/internal/script"
 )
 
-type ScreenPlayer interface {
-	PlayScreen(ctx context.Context, screenPlay ScreenPlay, picture Picture) (Played, error)
+type ScenePlayer interface {
+	PlayScene(ctx context.Context, scenePlay ScenePlay, picture Picture) (Played, error)
+	HurryScene(ctx context.Context, scenePlay ScenePlay) error
 }
 
 type PlayClock interface {
@@ -75,5 +76,5 @@ type Chunk struct {
 	PictureFile PictureFile
 	Length      time.Duration
 	PlacedCues  []PlacedCue
-	Bed         *Bed
+	Tracks      []*Track
 }

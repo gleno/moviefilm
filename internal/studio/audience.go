@@ -9,6 +9,7 @@ import (
 
 type Event struct {
 	Kind   string  `json:"kind"`
+	Track  string  `json:"track,omitzero"`
 	State  *State  `json:"state,omitzero"`
 	Clip   string  `json:"clip,omitzero"`
 	Volume float64 `json:"volume,omitzero"`

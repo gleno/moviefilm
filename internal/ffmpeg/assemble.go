@@ -21,7 +21,7 @@ func (_Ffmpeg) AssembleFilm(ctx context.Context, assembly film.Assembly) error {
 	defer os.RemoveAll(workshop)
 
 	soundtrack := _Soundtrack{workshop: workshop, length: lengthOf(assembly.Chunks)}
-	layers, err := soundtrack.layersOf(assembly.Chunks)
+	layers, err := soundtrack.layersOf(ctx, assembly.Chunks)
 	if err != nil {
 		return err
 	}

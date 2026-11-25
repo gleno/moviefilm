@@ -108,7 +108,7 @@ func TestEndingACameraTwiceTellsTheSameLength(test *testing.T) {
 	opened := openSteadyStage(test)
 	clock := newFrameClock(steadyFramesPerSecond)
 	recorded := &_RecordedPicture{}
-	camera, err := opened.stage.startFilming(clock, recorded, func(error) {})
+	camera, err := opened.stage.startFilming(clock, recorded, nil, false, func(error) {})
 	if err != nil {
 		test.Fatal(err)
 	}

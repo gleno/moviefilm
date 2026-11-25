@@ -113,8 +113,10 @@ function startPageClock() {
 
   let liveStepper = 0;
   let liveSteppedAt = 0;
+  let held = false;
 
   function live() {
+    held = false;
     if (liveStepper !== 0) return;
     liveSteppedAt = native.now();
     liveStepper = native.setInterval(() => {
@@ -124,7 +126,18 @@ function startPageClock() {
     }, 1000 / liveStepsPerSecond);
   }
 
+  function finishAnimations() {
+    for (const animation of document.getAnimations()) {
+      const end = Number(animation.effect?.getComputedTiming().endTime ?? Infinity);
+      if (Number.isFinite(end)) {
+        steppedAnimations.delete(animation);
+        attempt(() => animation.finish());
+      }
+    }
+  }
+
   function hold() {
+    held = true;
     native.clearInterval(liveStepper);
     liveStepper = 0;
   }
@@ -160,9 +173,13 @@ function startPageClock() {
     moviefilmClock: {
       hold,
       step(by: number) {
-        hold();
         step(by);
       },
+      stepHeld(by: number) {
+        if (!held) return;
+        step(by);
+      },
+      finishAnimations,
       live,
     },
   });

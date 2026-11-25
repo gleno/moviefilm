@@ -2,7 +2,6 @@ package studio
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -14,6 +13,8 @@ import (
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
+
+	"github.com/gleno/moviefilm/internal/film"
 )
 
 const (
@@ -24,60 +25,35 @@ const (
 	shortestEvery  = 100 * time.Millisecond
 )
 
-type Strip struct {
-	At     *Position
-	Every  time.Duration
-	Length time.Duration
+type StripShot struct {
+	Jpeg  []byte
+	Label string
 }
 
-type _StripShot struct {
-	jpeg  []byte
-	label string
-}
-
-func (studio *Studio) Strip(ctx context.Context, strip Strip) ([]byte, error) {
-	if strip.Every < shortestEvery || strip.Length <= 0 || strip.Length/strip.Every >= mostStripShots {
-		return nil, fault.Errorf("a strip takes a shot every %s or slower, and at most %d of them", shortestEvery, mostStripShots)
+func ComposeStripFrames(frames []film.Frame) ([]byte, error) {
+	if len(frames) == 0 {
+		return nil, fault.Errorf("studio: no frames captured for contact strip")
 	}
-	return take(studio.session, func(session *_Session) ([]byte, error) { return session.strip(ctx, strip) })
+	if len(frames) > mostStripShots {
+		frames = frames[:mostStripShots]
+	}
+	shots := make([]StripShot, 0, len(frames))
+	for _, frame := range frames {
+		shots = append(shots, StripShot{
+			Jpeg:  frame.Jpeg,
+			Label: fmt.Sprintf("+%.2fs", frame.At.Seconds()),
+		})
+	}
+	return ComposeStrip(shots)
 }
 
-func (session *_Session) strip(ctx context.Context, strip Strip) ([]byte, error) {
-	session.clock.pause()
-	if strip.At != nil {
-		session.jump(*strip.At)
+func ComposeStrip(shots []StripShot) ([]byte, error) {
+	if len(shots) == 0 {
+		return nil, fault.Errorf("studio: no shots to compose")
 	}
-	session.awaitStillness(ctx)
-
-	var shots []_StripShot
-	began := session.clock.Now()
-	session.clock.resume()
-	defer session.clock.pause()
-	for due := time.Duration(0); due <= strip.Length; due += strip.Every {
-		if err := session.clock.SleepUntil(ctx, began.Add(due)); err != nil {
-			return nil, err
-		}
-		state := session.situation.state()
-		if state.Problem != "" {
-			return nil, fault.Errorf("%s", state.Problem)
-		}
-		shot, err := session.stage.Shot()
-		if err != nil {
-			return nil, err
-		}
-		taken := session.clock.Now().Sub(began)
-		shots = append(shots, _StripShot{jpeg: shot, label: fmt.Sprintf("+%.2fs  screen %d beat %d", taken.Seconds(), state.Position.Screen, state.Position.Beat)})
-		if state.Status == endedStatus {
-			break
-		}
-	}
-	return composeStrip(shots)
-}
-
-func composeStrip(shots []_StripShot) ([]byte, error) {
 	var thumbnails []image.Image
 	for _, shot := range shots {
-		decoded, err := jpeg.Decode(bytes.NewReader(shot.jpeg))
+		decoded, err := jpeg.Decode(bytes.NewReader(shot.Jpeg))
 		if err != nil {
 			return nil, fault.Wrap(err, "studio: reading a shot")
 		}
@@ -94,7 +70,7 @@ func composeStrip(shots []_StripShot) ([]byte, error) {
 		picture := image.Rectangle{Min: corner, Max: corner.Add(image.Pt(cell.X, cell.Y-labelHeight))}
 		draw.ApproxBiLinear.Scale(sheet, picture.Inset(1), thumbnail, thumbnail.Bounds(), draw.Src, nil)
 		writer := font.Drawer{Dst: sheet, Src: image.White, Face: basicfont.Face7x13, Dot: fixed.P(corner.X+6, corner.Y+cell.Y-5)}
-		writer.DrawString(shots[index].label)
+		writer.DrawString(shots[index].Label)
 	}
 	var encoded bytes.Buffer
 	err := jpeg.Encode(&encoded, sheet, &jpeg.Options{Quality: 85})

@@ -2,6 +2,8 @@ package film
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/gleno/fault"
@@ -12,43 +14,85 @@ import (
 	"github.com/gleno/moviefilm/internal/speech"
 )
 
-func PlanScreen(ctx context.Context, screen script.Screen) (PlannedScreen, error) {
+func PlanScene(ctx context.Context, sceneIndex int, scene script.Scene) (PlannedScene, error) {
+	return planSceneScoped(ctx, sceneIndex, scene, nil, nil)
+}
+
+func planSceneScoped(ctx context.Context, sceneIndex int, scene script.Scene, skipBefore *int, skipAfter *int) (PlannedScene, error) {
 	loaded := ioc.GetProvided[script.Script](ctx)
-	lines, err := _LineReader{script: loaded}.readScreen(screen)
+	lines, err := _LineReader{script: loaded}.readScene(scene)
 	if err != nil {
-		return PlannedScreen{}, err
+		return PlannedScene{}, err
 	}
-	bed, err := planBed(ctx, screen)
+	tracks, err := planTracks(ctx, loaded, scene)
 	if err != nil {
-		return PlannedScreen{}, err
+		return PlannedScene{}, err
 	}
-	actionClips, err := synthesizeActionSounds(ctx, lines)
+	actionClips, err := synthesizeStepSounds(ctx, lines)
 	if err != nil {
-		return PlannedScreen{}, err
+		return PlannedScene{}, err
 	}
-	plannedScreen := PlannedScreen{
-		ScreenPlay:  ScreenPlay{Screen: screen, BurnCaptions: loaded.Moviefilm.Captions.Burn},
-		Bed:         bed,
+	planned := PlannedScene{
+		SceneIndex: sceneIndex,
+		ScenePlay: ScenePlay{
+			Scene:      scene,
+			SceneIndex: sceneIndex,
+			Captions:   loaded.Moviefilm.Captions,
+		},
+		Tracks:      tracks,
 		actionClips: actionClips,
 	}
-	for _, spokenLines := range groupBySpokenText(lines) {
-		spoken, err := spokenLines.speak(ctx, loaded)
-		if err != nil {
-			return PlannedScreen{}, err
+	groups := groupLines(lines)
+	for stretchIndex, group := range groups {
+		shouldSpeak := true
+		if skipBefore != nil && stretchIndex < *skipBefore {
+			shouldSpeak = false
 		}
-		stretch, err := spokenLines.stretchOver(spoken)
-		if err != nil {
-			return PlannedScreen{}, err
+		if skipAfter != nil && stretchIndex > *skipAfter {
+			shouldSpeak = false
 		}
-		sounds, err := spokenLines.soundsOver(ctx, spoken)
-		if err != nil {
-			return PlannedScreen{}, err
+		var spoken speech.Spoken
+		if shouldSpeak {
+			spoken, err = group.speak(ctx, loaded)
+			if err != nil {
+				return PlannedScene{}, err
+			}
 		}
-		plannedScreen.ScreenPlay.Stretches = append(plannedScreen.ScreenPlay.Stretches, stretch)
-		voice := Cue{Clip: spoken.Clip, Volume: loaded.Voices[spokenLines.joinedText.Voice].Loudness()}
-		plannedScreen.Heard = append(plannedScreen.Heard, Heard{Voice: voice, Sounds: sounds})
+		stretch, err := group.stretchOver(spoken, loaded)
+		if err != nil {
+			return PlannedScene{}, err
+		}
+		var sounds []PlacedCue
+		if shouldSpeak {
+			sounds, err = group.soundsOver(ctx, spoken)
+			if err != nil {
+				return PlannedScene{}, err
+			}
+		}
+		planned.ScenePlay.Stretches = append(planned.ScenePlay.Stretches, stretch)
+		voice := Cue{Clip: spoken.Clip, Volume: loaded.Voices[group.joinedText.Voice].Loudness()}
+		planned.Heard = append(planned.Heard, Heard{Voice: voice, Sounds: sounds})
 	}
-	return plannedScreen, nil
+	planned.Anchors = collectAnchors(planned.ScenePlay)
+	return planned, nil
+}
+
+func collectAnchors(scenePlay ScenePlay) []PlannedAnchor {
+	var anchors []PlannedAnchor
+	var stretchStart time.Duration
+	for stretchIndex, stretch := range scenePlay.Stretches {
+		for stepIndex, stepPlay := range stretch.Steps {
+			if stepPlay.Anchor != "" {
+				anchors = append(anchors, PlannedAnchor{
+					Name:     stepPlay.Anchor,
+					Position: Position{Stretch: stretchIndex, Step: stepIndex},
+					At:       stretchStart + stepPlay.At,
+				})
+			}
+		}
+		stretchStart += stretch.Length + stretch.Linger
+	}
+	return anchors
 }
 
 func synthesizeSound(ctx context.Context, name string) (sound.Clip, error) {
@@ -57,54 +101,184 @@ func synthesizeSound(ctx context.Context, name string) (sound.Clip, error) {
 	return clip, fault.Wrapf(err, "sounds.%s", name)
 }
 
-func synthesizeActionSounds(ctx context.Context, lines []_Line) (map[string]sound.Clip, error) {
-	actionClips := map[string]sound.Clip{}
+func synthesizeStepSounds(ctx context.Context, lines []_Line) (map[string]sound.Clip, error) {
+	clips := map[string]sound.Clip{}
+	collect := func(name string) error {
+		if _, exists := clips[name]; exists {
+			return nil
+		}
+		clip, err := synthesizeSound(ctx, name)
+		if err != nil {
+			return err
+		}
+		clips[name] = clip
+		return nil
+	}
+	var walk func(step script.Step) error
+	walk = func(step script.Step) error {
+		if step.Play != nil {
+			if err := collect(step.Play.Sound); err != nil {
+				return err
+			}
+		}
+		if step.Type != nil && step.Type.Sound != nil {
+			if err := collect(step.Type.Sound.Sound); err != nil {
+				return err
+			}
+		}
+		for _, branch := range step.Parallel {
+			for _, child := range branch.Steps {
+				if err := walk(child); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	for _, line := range lines {
-		for _, action := range line.stepPlay.Actions {
-			if action.Sound == nil {
-				continue
+		if err := walk(line.stepPlay.Step); err != nil {
+			return nil, err
+		}
+		for _, branch := range line.stepPlay.Branches {
+			for _, child := range branch.Steps {
+				if err := walk(child); err != nil {
+					return nil, err
+				}
 			}
-			clip, err := synthesizeSound(ctx, action.Sound.Sound)
-			if err != nil {
-				return nil, err
-			}
-			actionClips[action.Sound.Sound] = clip
 		}
 	}
-	return actionClips, nil
+	return clips, nil
 }
 
-func planBed(ctx context.Context, screen script.Screen) (*Bed, error) {
-	background := backgroundOf(screen)
-	if background == nil {
-		return nil, nil
+func mergeAudioTracks(loaded script.Script, scene script.Scene) map[string]script.AudioTrack {
+	merged := map[string]script.AudioTrack{}
+	for name, setting := range loaded.Moviefilm.Audio {
+		if setting.Track != nil {
+			merged[name] = *setting.Track
+		}
 	}
-	clip, err := synthesizeSound(ctx, background.Sound)
-	if err != nil {
-		return nil, err
+	for name, setting := range scene.Audio {
+		if setting.Muted {
+			delete(merged, name)
+			continue
+		}
+		if setting.Track != nil {
+			merged[name] = *setting.Track
+		}
 	}
-	loop := ioc.GetProvided[script.Script](ctx).Sounds[background.Sound].Loop
-	return &Bed{Cue: Cue{Clip: clip, Volume: background.Loudness()}, Loop: loop, Fade: background.Fade}, nil
+	return merged
 }
 
-func backgroundOf(screen script.Screen) *script.Background {
-	if screen.Template != nil {
-		return screen.Template.Background
+func planTracks(ctx context.Context, loaded script.Script, scene script.Scene) ([]*Track, error) {
+	merged := mergeAudioTracks(loaded, scene)
+	var tracks []*Track
+	for _, name := range slices.Sorted(maps.Keys(merged)) {
+		spec := merged[name]
+		clip, err := synthesizeSound(ctx, spec.Sound)
+		if err != nil {
+			return nil, err
+		}
+		declared := loaded.Sounds[spec.Sound]
+		tracks = append(tracks, &Track{
+			Name:      name,
+			SoundName: spec.Sound,
+			Cue:       Cue{Clip: clip, Volume: spec.Loudness()},
+			Loop:      spec.Loops(declared),
+			Fade:      spec.Fade,
+			End:       spec.End,
+		})
 	}
-	return screen.Browser.Background
+	return tracks, nil
 }
 
-func (spokenLines _SpokenLines) soundsOver(ctx context.Context, spoken speech.Spoken) ([]PlacedCue, error) {
+type _SpokenGroup struct {
+	joinedText speech.JoinedText
+	sayIndices map[int]int
+	lines      []_Line
+}
+
+func groupLines(lines []_Line) []_SpokenGroup {
+	var groups []_SpokenGroup
+	var pending []_Line
+
+	flushSpoken := func(run []_Line) {
+		var says []speech.Say
+		sayToLine := map[int]int{}
+		for lineIndex, line := range run {
+			if line.say.Text != "" {
+				sayToLine[len(says)] = lineIndex
+				says = append(says, line.say)
+			}
+		}
+		joined := speech.Join(says)
+		if len(joined) == 0 {
+			groups = append(groups, _SpokenGroup{lines: run})
+			return
+		}
+		cursor := 0
+		for joinedIndex, joinedText := range joined {
+			lastSay := joinedText.Says[len(joinedText.Says)-1].Index
+			endLine := sayToLine[lastSay] + 1
+			if joinedIndex == len(joined)-1 {
+				endLine = len(run)
+			}
+			slice := run[cursor:endLine]
+			sayIndices := map[int]int{}
+			for pos, joinedSay := range joinedText.Says {
+				sayIndices[sayToLine[joinedSay.Index]-cursor] = pos
+			}
+			groups = append(groups, _SpokenGroup{
+				joinedText: joinedText,
+				sayIndices: sayIndices,
+				lines:      slice,
+			})
+			cursor = endLine
+		}
+	}
+
+	for _, line := range lines {
+		switch {
+		case line.say.Text != "":
+			pending = append(pending, line)
+			if line.splitsAfter {
+				flushSpoken(pending)
+				pending = nil
+			}
+		case line.instant:
+			pending = append(pending, line)
+		default:
+			if len(pending) > 0 {
+				flushSpoken(pending)
+				pending = nil
+			}
+			groups = append(groups, _SpokenGroup{lines: []_Line{line}})
+		}
+	}
+	if len(pending) > 0 {
+		flushSpoken(pending)
+	}
+	return groups
+}
+
+func (group _SpokenGroup) speak(ctx context.Context, loaded script.Script) (speech.Spoken, error) {
+	if group.joinedText.Text == "" {
+		return speech.Spoken{}, nil
+	}
+	voice := loaded.Voices[group.joinedText.Voice]
+	return ioc.GetProvided[speech.VoiceSynthesizer](ctx).SynthesizeVoice(ctx, voice, group.joinedText.Text)
+}
+
+func (group _SpokenGroup) soundsOver(ctx context.Context, spoken speech.Spoken) ([]PlacedCue, error) {
 	var sounds []PlacedCue
-	for index, line := range spokenLines.lines {
+	for lineIndex, line := range group.lines {
 		for _, soundMark := range line.soundMarks {
 			clip, err := synthesizeSound(ctx, soundMark.Sound)
 			if err != nil {
 				return nil, err
 			}
 			placed := PlacedCue{Cue: cueOf(clip, soundMark.SoundCue)}
-			if spokenLines.joinedText.Text != "" {
-				placed.At = spoken.TimeAt(spokenLines.joinedText.Says[index], soundMark.Offset)
+			if sayPos, ok := group.sayIndices[lineIndex]; ok && group.joinedText.Text != "" {
+				placed.At = spoken.TimeAt(group.joinedText.Says[sayPos], soundMark.Offset)
 			}
 			sounds = append(sounds, placed)
 		}
@@ -112,81 +286,96 @@ func (spokenLines _SpokenLines) soundsOver(ctx context.Context, spoken speech.Sp
 	return sounds, nil
 }
 
-type _SpokenLines struct {
-	joinedText speech.JoinedText
-	lines      []_Line
-}
-
-func groupBySpokenText(lines []_Line) []_SpokenLines {
-	says := make([]speech.Say, len(lines))
-	for index, line := range lines {
-		says[index] = line.say
+func (group _SpokenGroup) stretchOver(spoken speech.Spoken, loaded script.Script) (Stretch, error) {
+	lines := group.lines
+	var linger time.Duration
+	for _, line := range lines {
+		linger += line.linger
 	}
-	joinedTexts := speech.Join(says)
-	var groups []_SpokenLines
-	for index, line := range lines {
-		switch {
-		case line.say.Text == "":
-			groups = append(groups, _SpokenLines{lines: []_Line{line}})
-		case len(joinedTexts) > 0 && joinedTexts[0].Says[0].Index == index:
-			spokenLines := _SpokenLines{joinedText: joinedTexts[0]}
-			for _, joinedSay := range joinedTexts[0].Says {
-				spokenLines.lines = append(spokenLines.lines, lines[joinedSay.Index])
+	stretch := Stretch{Length: spoken.Length, Linger: linger}
+	nextSayAt := func(from int) time.Duration {
+		for index := from; index < len(lines); index++ {
+			if sayPos, ok := group.sayIndices[index]; ok && group.joinedText.Text != "" {
+				return spoken.TimeAt(group.joinedText.Says[sayPos], 0)
 			}
-			groups = append(groups, spokenLines)
-			joinedTexts = joinedTexts[1:]
 		}
+		return spoken.Length
 	}
-	return groups
-}
-
-func (spokenLines _SpokenLines) speak(ctx context.Context, loaded script.Script) (speech.Spoken, error) {
-	if spokenLines.joinedText.Text == "" {
-		return speech.Spoken{}, nil
-	}
-	voice := loaded.Voices[spokenLines.joinedText.Voice]
-	return ioc.GetProvided[speech.VoiceSynthesizer](ctx).SynthesizeVoice(ctx, voice, spokenLines.joinedText.Text)
-}
-
-func (spokenLines _SpokenLines) stretchOver(spoken speech.Spoken) (Stretch, error) {
-	lines := spokenLines.lines
-	stretch := Stretch{Length: spoken.Length, Linger: lines[len(lines)-1].linger}
+	var spokenPositions []int
 	for index, line := range lines {
 		stepPlay := line.stepPlay
-		if spokenLines.joinedText.Text != "" {
-			joinedSay := spokenLines.joinedText.Says[index]
+		if sayPos, ok := group.sayIndices[index]; ok && group.joinedText.Text != "" {
+			joinedSay := group.joinedText.Says[sayPos]
 			stepPlay.At = spoken.TimeAt(joinedSay, 0)
-			stepPlay.Actions = line.actionsInTimeWith(spoken, joinedSay)
+			stepPlay.Branches = branchesInTimeWith(line.say.Text, stepPlay.Branches, spoken, joinedSay)
+			spokenPositions = append(spokenPositions, index)
+		} else if group.joinedText.Text != "" {
+			stepPlay.At = nextSayAt(index)
 		}
 		stretch.Steps = append(stretch.Steps, stepPlay)
 	}
-	for index, line := range lines[:len(lines)-1] {
-		actionsLength := lengthOf(stretch.Steps[index].Actions)
-		if untilNextStep := stretch.Steps[index+1].At - stretch.Steps[index].At; actionsLength > untilNextStep {
-			return Stretch{}, fault.Errorf("%s: its actions take %s but the next step starts %s after it; give it a linger or fewer actions", line.place, actionsLength, untilNextStep)
+	if group.joinedText.Text == "" && len(stretch.Steps) == 1 {
+		step := stretch.Steps[0]
+		if step.Step.Act() != nil && step.Step.Wait == nil {
+			if length, isKnown := step.Step.Act().Length(); isKnown {
+				stretch.Length = length
+			}
+		} else if len(step.Branches) > 0 {
+			stretch.Length = maxBranchesLength(step.Branches, loaded)
+		}
+	}
+	if spoken.Length > 0 {
+		for pos := 0; pos+1 < len(spokenPositions); pos++ {
+			index := spokenPositions[pos]
+			nextIndex := spokenPositions[pos+1]
+			stepPlay := stretch.Steps[index]
+			if len(stepPlay.Branches) == 0 {
+				continue
+			}
+			actionsLength := maxBranchesLength(stepPlay.Branches, loaded)
+			untilNext := stretch.Steps[nextIndex].At - stepPlay.At
+			if actionsLength > untilNext {
+				return Stretch{}, fault.Errorf("%s: its parallel actions take %s but the next say starts %s after it; add a wait step to split the stretch", lines[index].place, actionsLength, untilNext)
+			}
 		}
 	}
 	return stretch, nil
 }
 
-func (line _Line) actionsInTimeWith(spoken speech.Spoken, joinedSay speech.JoinedSay) []script.Action {
+func branchesInTimeWith(text string, branches []script.Branch, spoken speech.Spoken, joinedSay speech.JoinedSay) []script.Branch {
+	if len(branches) == 0 {
+		return nil
+	}
 	stepStarts := spoken.TimeAt(joinedSay, 0)
 	var lettersSaidAt []time.Duration
-	for _, offset := range script.LettersSaid(line.say.Text) {
+	for _, offset := range script.LettersSaid(text) {
 		lettersSaidAt = append(lettersSaidAt, spoken.TimeAt(joinedSay, offset)-stepStarts)
 	}
-	var actions []script.Action
-	for _, action := range line.stepPlay.Actions {
-		actions = append(actions, action.InTimeWith(lettersSaidAt))
+	timed := make([]script.Branch, len(branches))
+	for index, branch := range branches {
+		steps := make([]script.Step, len(branch.Steps))
+		for stepIndex, step := range branch.Steps {
+			steps[stepIndex] = step.InTimeWith(lettersSaidAt)
+		}
+		timed[index] = script.Branch{Steps: steps}
 	}
-	return actions
+	return timed
 }
 
-func lengthOf(actions []script.Action) time.Duration {
-	var length time.Duration
-	for _, action := range actions {
-		actLength, _ := action.Act().Length()
-		length += actLength
+func maxBranchesLength(branches []script.Branch, loaded script.Script) time.Duration {
+	var longest time.Duration
+	for _, branch := range branches {
+		var branchLength time.Duration
+		for _, step := range branch.Steps {
+			switch {
+			case step.Play != nil && step.Play.Wait:
+				branchLength += time.Duration(loaded.Sounds[step.Play.Sound].Duration)
+			case step.Act() != nil:
+				length, _ := step.Act().Length()
+				branchLength += length
+			}
+		}
+		longest = max(longest, branchLength)
 	}
-	return length
+	return longest
 }

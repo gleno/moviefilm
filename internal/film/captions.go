@@ -12,34 +12,57 @@ type _CaptionCue struct {
 	text  string
 }
 
-func (assembly Assembly) captionCues(plannedScreens []PlannedScreen, playeds []Played) []_CaptionCue {
+func (assembly Assembly) captionCues(plannedScenes []PlannedScene, playeds []Played) []_CaptionCue {
 	var cues []_CaptionCue
-	var screenStarted time.Duration
-	for screen, plannedScreen := range plannedScreens {
-		for index, stretch := range plannedScreen.ScreenPlay.Stretches {
-			stretchCues := stretch.makeCues(screenStarted + playeds[screen].StretchStarts[index])
-			if stretch.Steps[0].Continues && len(cues) > 0 && len(stretchCues) > 0 {
+	var sceneStarted time.Duration
+	for sceneIndex, plannedScene := range plannedScenes {
+		chunkLength := assembly.Chunks[sceneIndex].Length
+		played := playeds[sceneIndex]
+		for stretchIndex, stretch := range plannedScene.ScenePlay.Stretches {
+			stretchStart, wasPlayed := played.StretchStarts[stretchIndex]
+			if !wasPlayed {
+				continue
+			}
+			stretchEnd := stretchStart + stretch.Length
+			if filmedEnd, hasEnd := played.StretchEnds[stretchIndex]; hasEnd && filmedEnd < stretchEnd {
+				stretchEnd = filmedEnd
+			}
+			stretchCues := stretch.makeCues(sceneStarted, stretchStart, stretchEnd, chunkLength)
+			if len(stretch.Steps) > 0 && stretch.Steps[0].Continues && len(cues) > 0 && len(stretchCues) > 0 {
 				cues[len(cues)-1].end = stretchCues[0].end
 				stretchCues = stretchCues[1:]
 			}
 			cues = append(cues, stretchCues...)
 		}
-		screenStarted += assembly.Chunks[screen].Length
+		sceneStarted += chunkLength
 	}
 	return cues
 }
 
-func (stretch Stretch) makeCues(stretchStart time.Duration) []_CaptionCue {
+func (stretch Stretch) makeCues(sceneStarted time.Duration, stretchStart time.Duration, stretchEnd time.Duration, chunkLength time.Duration) []_CaptionCue {
 	var cues []_CaptionCue
 	for index, stepPlay := range stretch.Steps {
 		if stepPlay.Caption == "" {
 			continue
 		}
-		ends := stretch.Length
-		if index+1 < len(stretch.Steps) {
-			ends = stretch.Steps[index+1].At
+		ends := stretchEnd - stretchStart
+		for next := index + 1; next < len(stretch.Steps); next++ {
+			if stretch.Steps[next].Speaks {
+				ends = min(ends, stretch.Steps[next].At)
+				break
+			}
 		}
-		cues = append(cues, _CaptionCue{start: stretchStart + stepPlay.At, end: stretchStart + ends, text: stepPlay.Caption})
+		start := stretchStart + stepPlay.At
+		end := stretchStart + ends
+		if end <= 0 || start >= chunkLength {
+			continue
+		}
+		start = max(start, 0)
+		end = min(end, chunkLength)
+		if end <= start {
+			continue
+		}
+		cues = append(cues, _CaptionCue{start: sceneStarted + start, end: sceneStarted + end, text: stepPlay.Caption})
 	}
 	return cues
 }

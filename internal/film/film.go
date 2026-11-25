@@ -14,80 +14,108 @@ import (
 	"github.com/gleno/moviefilm/internal/script"
 )
 
-func Plan(ctx context.Context) ([]PlannedScreen, error) {
-	screens := ioc.GetProvided[script.Script](ctx).Moviefilm.Screens
-	var plannedScreens []PlannedScreen
-	for index, screen := range screens {
-		log.Printf("speaking screen %d of %d", index+1, len(screens))
-		plannedScreen, err := PlanScreen(ctx, screen)
+func Plan(ctx context.Context) ([]PlannedScene, error) {
+	scenes := ioc.GetProvided[script.Script](ctx).Moviefilm.Scenes
+	var plannedScenes []PlannedScene
+	for index, scene := range scenes {
+		log.Printf("speaking scene %d of %d", index+1, len(scenes))
+		plannedScene, err := PlanScene(ctx, index, scene)
 		if err != nil {
-			return nil, fault.Wrapf(err, "moviefilm.screens[%d]", index)
+			return nil, fault.Wrapf(err, "moviefilm.scenes[%d]", index)
 		}
-		plannedScreens = append(plannedScreens, plannedScreen)
+		plannedScenes = append(plannedScenes, plannedScene)
 	}
-	shareBeds(plannedScreens)
-	return plannedScreens, nil
+	shareTracks(plannedScenes)
+	return plannedScenes, nil
 }
 
-type FilmedScreen struct {
-	PlannedScreen PlannedScreen
-	Played        Played
-	PictureFile   PictureFile
+type FilmedScene struct {
+	PlannedScene PlannedScene
+	Played       Played
+	PictureFile  PictureFile
 }
 
-func Shoot(ctx context.Context, plannedScreens []PlannedScreen) error {
-	var filmedScreens []FilmedScreen
-	var before FilmedScreen
-	for index, plannedScreen := range plannedScreens {
-		log.Printf("filming screen %d of %d", index+1, len(plannedScreens))
-		filmedScreen, err := FilmScreen(ctx, index, plannedScreen.After(before))
+type ShootOptions struct {
+	Output string
+	Strict bool
+}
+
+func Shoot(ctx context.Context, plannedRange PlannedRange, options ShootOptions) ([]FilmedScene, error) {
+	player := ioc.GetProvided[ScenePlayer](ctx)
+	for _, hurry := range plannedRange.HurryScenes {
+		if err := player.HurryScene(ctx, hurry); err != nil {
+			return nil, fault.Wrapf(err, "moviefilm.scenes[%d]", hurry.SceneIndex)
+		}
+	}
+	var filmedScenes []FilmedScene
+	var before FilmedScene
+	for index, plannedScene := range plannedRange.Scenes {
+		log.Printf("filming scene %d of %d", index+1, len(plannedRange.Scenes))
+		prepared := plannedScene.After(before)
+		prepared.ScenePlay.Strict = options.Strict
+		filmedScene, err := FilmScene(ctx, plannedScene.SceneIndex, prepared)
 		if err != nil {
-			return err
+			return filmedScenes, err
 		}
-		filmedScreens = append(filmedScreens, filmedScreen)
-		before = filmedScreen
+		filmedScenes = append(filmedScenes, filmedScene)
+		before = filmedScene
 	}
-	return AssembleFilmedScreens(ctx, filmedScreens)
+	if err := AssembleFilmedScenesTo(ctx, options.Output, filmedScenes); err != nil {
+		return filmedScenes, err
+	}
+	return filmedScenes, nil
 }
 
-func (plannedScreen PlannedScreen) After(before FilmedScreen) PlannedScreen {
-	plannedScreen.ScreenPlay.OpensOn = before.Played.Closing
-	return plannedScreen
+func (plannedScene PlannedScene) After(before FilmedScene) PlannedScene {
+	if plannedScene.ScenePlay.From.Stretch == 0 && plannedScene.ScenePlay.From.Step == 0 && plannedScene.ScenePlay.FromOffset == 0 {
+		plannedScene.ScenePlay.OpensOn = before.Played.Closing
+	}
+	return plannedScene
 }
 
-func FilmScreen(ctx context.Context, number int, plannedScreen PlannedScreen) (FilmedScreen, error) {
+func FilmScene(ctx context.Context, number int, plannedScene PlannedScene) (FilmedScene, error) {
 	loaded := ioc.GetProvided[script.Script](ctx)
+	name := fmt.Sprintf("scene-%03d", number)
+	if plannedScene.ScenePlay.Scene.Id != "" {
+		name = fmt.Sprintf("%02d-%s", number, plannedScene.ScenePlay.Scene.Id)
+	}
 	pictureFile := PictureFile{
-		Path:      filepath.Join(loaded.Workshop(), "chunks", fmt.Sprintf("screen-%03d.mp4", number)),
+		Path:      filepath.Join(loaded.Workshop(), "chunks", name+".mp4"),
 		Size:      loaded.Moviefilm.PictureSize(),
 		FrameRate: FrameRate(loaded.Moviefilm.FramesPerSecond),
 	}
-	played, err := shootScreen(ctx, plannedScreen, pictureFile)
-	filmedScreen := FilmedScreen{PlannedScreen: plannedScreen, Played: played, PictureFile: pictureFile}
-	return filmedScreen, fault.Wrapf(err, "moviefilm.screens[%d]", number)
+	played, err := shootScene(ctx, plannedScene, pictureFile)
+	filmedScene := FilmedScene{PlannedScene: plannedScene, Played: played, PictureFile: pictureFile}
+	return filmedScene, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
 }
 
-func sharingBeds(filmedScreens []FilmedScreen) []PlannedScreen {
-	plannedScreens := make([]PlannedScreen, len(filmedScreens))
-	for index, filmedScreen := range filmedScreens {
-		plannedScreens[index] = filmedScreen.PlannedScreen
+func sharingTracks(filmedScenes []FilmedScene) []PlannedScene {
+	plannedScenes := make([]PlannedScene, len(filmedScenes))
+	for index, filmedScene := range filmedScenes {
+		plannedScenes[index] = filmedScene.PlannedScene
 	}
-	shareBeds(plannedScreens)
-	return plannedScreens
+	shareTracks(plannedScenes)
+	return plannedScenes
 }
 
-func AssembleFilmedScreens(ctx context.Context, filmedScreens []FilmedScreen) error {
+func AssembleFilmedScenesTo(ctx context.Context, output string, filmedScenes []FilmedScene) error {
 	loaded := ioc.GetProvided[script.Script](ctx)
-	plannedScreens := sharingBeds(filmedScreens)
-	assembly := Assembly{Output: loaded.Moviefilm.Output}
+	if output == "" {
+		output = loaded.DefaultOutput()
+	}
+	if err := os.MkdirAll(filepath.Dir(output), 0o755); err != nil {
+		return fault.Wrap(err, "creating output directory")
+	}
+	plannedScenes := sharingTracks(filmedScenes)
+	assembly := Assembly{Output: output}
 	var playeds []Played
-	for index, filmedScreen := range filmedScreens {
-		playeds = append(playeds, filmedScreen.Played)
+	for index, filmedScene := range filmedScenes {
+		playeds = append(playeds, filmedScene.Played)
 		assembly.Chunks = append(assembly.Chunks, Chunk{
-			PictureFile: filmedScreen.PictureFile,
-			Length:      filmedScreen.PictureFile.FrameRate.Rounded(filmedScreen.Played.Length),
-			PlacedCues:  plannedScreens[index].placeCues(filmedScreen.Played),
-			Bed:         plannedScreens[index].Bed,
+			PictureFile: filmedScene.PictureFile,
+			Length:      filmedScene.PictureFile.FrameRate.Rounded(filmedScene.Played.Length),
+			PlacedCues:  plannedScenes[index].placeCues(filmedScene.Played),
+			Tracks:      plannedScenes[index].Tracks,
 		})
 	}
 	log.Printf("assembling %s", assembly.Output)
@@ -98,14 +126,14 @@ func AssembleFilmedScreens(ctx context.Context, filmedScreens []FilmedScreen) er
 		return nil
 	}
 	captions := strings.TrimSuffix(assembly.Output, filepath.Ext(assembly.Output)) + ".vtt"
-	return fault.Wrap(os.WriteFile(captions, []byte(writeWebVtt(assembly.captionCues(plannedScreens, playeds))), 0o644), "writing the captions")
+	return fault.Wrap(os.WriteFile(captions, []byte(writeWebVtt(assembly.captionCues(plannedScenes, playeds))), 0o644), "writing the captions")
 }
 
-func shootScreen(ctx context.Context, plannedScreen PlannedScreen, pictureFile PictureFile) (Played, error) {
+func shootScene(ctx context.Context, plannedScene PlannedScene, pictureFile PictureFile) (Played, error) {
 	picture, err := ioc.GetProvided[FilmAssembler](ctx).OpenPicture(ctx, pictureFile)
 	if err != nil {
 		return Played{}, err
 	}
-	played, playErr := ioc.GetProvided[ScreenPlayer](ctx).PlayScreen(ctx, plannedScreen.ScreenPlay, picture)
+	played, playErr := ioc.GetProvided[ScenePlayer](ctx).PlayScene(ctx, plannedScene.ScenePlay, picture)
 	return played, fault.Coalesce(playErr, picture.Close())
 }

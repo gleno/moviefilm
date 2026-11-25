@@ -35,16 +35,18 @@ voices:
   mascot: {provider: silent, model: none, id: none, default: true}
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
   captions: {burn: false, file: false}
-  screens:
-    - browser:
-        start: ${config.app + "/strict"}
-        ready: "#answered"
-        steps:
-          - say: "Kept."
+  scenes:
+    - id: strict
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/strict"}
+            ready: "#answered"
+      steps:
+        - say: "Kept."
 `
 
 func TestAFilmedPageKeepsACookieItSetsForItsOwnSiteOnly(test *testing.T) {
@@ -78,13 +80,13 @@ func TestAFilmedPageKeepsACookieItSetsForItsOwnSiteOnly(test *testing.T) {
 		test.Fatal(err)
 	}
 	test.Cleanup(func() { stage.Close() })
-	plannedScreen, err := film.PlanScreen(ctx, loaded.Moviefilm.Screens[0])
+	plannedScene, err := film.PlanScene(ctx, 0, loaded.Moviefilm.Scenes[0])
 	if err != nil {
 		test.Fatal(err)
 	}
 	recorded := &_RecordedPicture{}
 
-	if _, err := stage.PlayScreen(ctx, plannedScreen.ScreenPlay, recorded); err != nil {
+	if _, err := stage.PlayScene(ctx, plannedScene.ScenePlay, recorded); err != nil {
 		test.Fatal(err)
 	}
 

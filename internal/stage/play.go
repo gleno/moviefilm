@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"maps"
+	"sync"
+	"time"
 
 	"github.com/gleno/fault"
 	"github.com/gleno/ioc"
@@ -12,38 +15,62 @@ import (
 	"github.com/gleno/moviefilm/internal/script"
 )
 
-const noInlay = -1
-
 var errAudienceLeft = fault.Sentinel("the audience left")
 
 type _Performance struct {
-	hands      _Hands
-	screenPlay film.ScreenPlay
-	tell       func(film.Moment) error
-	inlayStep  int
+	hands     _Hands
+	scenePlay film.ScenePlay
+	tell      func(film.Moment) error
 }
 
-func (stage *Stage) PlayScreen(ctx context.Context, screenPlay film.ScreenPlay, picture film.Picture) (film.Played, error) {
-	if err := stage.drawCurtain(screenPlay.OpensOn); err != nil {
+func (stage *Stage) HurryScene(ctx context.Context, scenePlay film.ScenePlay) error {
+	performance := &_Performance{
+		hands:     stage.handsFor(ctx),
+		scenePlay: scenePlay,
+		tell:      func(film.Moment) error { return nil },
+	}
+	if err := performance.setScene(); err != nil {
+		return err
+	}
+	var allSteps []film.StepPlay
+	for _, stretch := range scenePlay.Stretches {
+		allSteps = append(allSteps, stretch.Steps...)
+	}
+	return performance.hurryThrough(allSteps)
+}
+
+func (stage *Stage) PlayScene(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture) (film.Played, error) {
+	if err := stage.drawCurtain(scenePlay.OpensOn, scenePlay.Scene.Transition); err != nil {
 		return film.Played{}, err
 	}
-	played, err := stage.filmPerformance(ctx, screenPlay, picture)
+	played, err := stage.filmPerformance(ctx, scenePlay, picture, false)
+	if err == nil {
+		report, auditErr := stage.Audit()
+		played.Diagnostics = report.Diagnostics
+		if auditErr != nil {
+			err = auditErr
+		} else if hard := report.HardError(); hard != nil {
+			err = hard
+		} else if scenePlay.Strict {
+			err = report.WarningError()
+		}
+	}
 	return played, fault.Coalesce(err, stage.dropCurtain())
 }
 
-func (stage *Stage) filmPerformance(ctx context.Context, screenPlay film.ScreenPlay, picture film.Picture) (film.Played, error) {
+func (stage *Stage) filmPerformance(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture, fast bool) (film.Played, error) {
 	clock := newFrameClock(film.FrameRate(ioc.GetProvided[script.Script](ctx).Moviefilm.FramesPerSecond))
 	ctx, fail := context.WithCancelCause(ioc.WithOverride(ctx, ioc.As[film.PlayClock](clock)))
 	defer fail(nil)
 	var played film.Played
 	var camera *_Camera
 	var playErr error
-	for moment, err := range stage.Perform(ctx, screenPlay) {
+	for moment, err := range stage.Perform(ctx, scenePlay) {
 		switch {
 		case err != nil:
 			playErr = err
 		case moment.Kind == film.SceneSet:
-			camera, playErr = stage.startFilming(clock, picture, fail)
+			camera, playErr = stage.startFilming(clock, picture, scenePlay.Scene.Transition, fast, fail)
 		default:
 			played.Note(moment, clock.started)
 		}
@@ -60,7 +87,7 @@ func (stage *Stage) filmPerformance(ctx context.Context, screenPlay film.ScreenP
 	return played, fault.Coalesce(filmErr, playErr)
 }
 
-func (stage *Stage) Perform(ctx context.Context, screenPlay film.ScreenPlay) iter.Seq2[film.Moment, error] {
+func (stage *Stage) Perform(ctx context.Context, scenePlay film.ScenePlay) iter.Seq2[film.Moment, error] {
 	return func(yield func(film.Moment, error) bool) {
 		tell := func(moment film.Moment) error {
 			if !yield(moment, nil) {
@@ -68,7 +95,7 @@ func (stage *Stage) Perform(ctx context.Context, screenPlay film.ScreenPlay) ite
 			}
 			return nil
 		}
-		performance := &_Performance{hands: stage.handsFor(ctx), screenPlay: screenPlay, tell: tell, inlayStep: noInlay}
+		performance := &_Performance{hands: stage.handsFor(ctx), scenePlay: scenePlay, tell: tell}
 		err := performance.play()
 		if errors.Is(err, errAudienceLeft) {
 			return
@@ -80,202 +107,474 @@ func (stage *Stage) Perform(ctx context.Context, screenPlay film.ScreenPlay) ite
 }
 
 func (performance *_Performance) play() error {
-	screenPlay := performance.screenPlay
-	if err := performance.setScene(); err != nil {
-		return err
-	}
-	if err := performance.hurryThrough(screenPlay.StepsBefore(screenPlay.From)); err != nil {
-		return err
+	scenePlay := performance.scenePlay
+	if !scenePlay.FromLive {
+		if err := performance.setScene(); err != nil {
+			return err
+		}
+		if err := performance.hurryThrough(scenePlay.StepsBefore(scenePlay.From)); err != nil {
+			return err
+		}
+		if scenePlay.From.Stretch > 0 || scenePlay.From.Step > 0 || scenePlay.FromOffset > 0 {
+			if err := performance.hands.stage.finishStageAnimations(); err != nil {
+				return err
+			}
+			if scenePlay.FromOffset > 0 {
+				if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	if err := performance.tell(film.Moment{Kind: film.SceneSet, At: performance.hands.clock.Now()}); err != nil {
 		return err
 	}
-	for index := screenPlay.From.Stretch; index < len(screenPlay.Stretches); index++ {
+	endStretch := len(scenePlay.Stretches) - 1
+	if scenePlay.To != nil && scenePlay.To.Stretch < len(scenePlay.Stretches) {
+		endStretch = scenePlay.To.Stretch
+	}
+	for index := scenePlay.From.Stretch; index <= endStretch && index < len(scenePlay.Stretches); index++ {
 		from := film.Position{Stretch: index}
-		if index == screenPlay.From.Stretch {
-			from.Step = screenPlay.From.Step
+		var fromOffset time.Duration
+		if index == scenePlay.From.Stretch {
+			from.Step = scenePlay.From.Step
+			fromOffset = scenePlay.FromOffset
 		}
-		if err := performance.playStretch(screenPlay.Stretches[index], from); err != nil {
+		var toStep *int
+		var toOffset time.Duration
+		if scenePlay.To != nil && index == scenePlay.To.Stretch {
+			stepLimit := scenePlay.To.Step
+			toStep = &stepLimit
+			if scenePlay.ToOffset != nil {
+				toOffset = *scenePlay.ToOffset
+			}
+		}
+		stopped, err := performance.playStretch(scenePlay.Stretches[index], from, fromOffset, toStep, toOffset)
+		if err != nil {
+			return err
+		}
+		if stopped {
+			break
+		}
+	}
+	if scenePlay.To == nil {
+		if _, err := performance.hands.stage.call("setCaption", scenePlay.Captions.Template, ""); err != nil {
 			return err
 		}
 	}
-	if _, err := performance.hands.stage.call("caption", ""); err != nil {
-		return err
-	}
-	return performance.showInlay(nil)
+	return nil
 }
 
 func (performance *_Performance) setScene() error {
-	stage, screen := performance.hands.stage, performance.screenPlay.Screen
-	if _, err := stage.call("caption", ""); err != nil {
+	stage := performance.hands.stage
+	scenePlay := performance.scenePlay
+	scene := scenePlay.Scene
+	loaded := performance.hands.script
+
+	if _, err := stage.call("setCaption", scenePlay.Captions.Template, ""); err != nil {
 		return err
 	}
-	if _, err := stage.call("hide", "inlay"); err != nil {
+
+	nextLayers := map[string]*_LayerState{}
+	keepDomNames := []string{}
+
+	sceneOverridesPointer := false
+	for _, layer := range scene.Layers {
+		if layer.LayerName() == script.BuiltinPointer {
+			sceneOverridesPointer = true
+			break
+		}
+	}
+
+	overlayList := scenePlay.Overlays
+	if len(overlayList) == 0 {
+		overlayList = defaultOverlaysOf(loaded)
+	}
+	for index, overlay := range overlayList {
+		zIndex := 1000 + index
+		if overlay.Name == script.BuiltinPointer && overlay.Template == "" {
+			zIndex = 1500
+		}
+		templateName := overlay.Template
+		if templateName == "" && overlay.Name == script.BuiltinPointer {
+			templateName = builtinPointer
+		}
+		state := &_LayerState{
+			name:      overlay.Name,
+			template:  templateName,
+			arguments: maps.Clone(overlay.Arguments),
+			state:     overlay.State,
+			visible:   overlay.Visible,
+			place:     overlay.Place,
+			zIndex:    zIndex,
+			isOverlay: true,
+			at:        overlay.At,
+		}
+		if existing := stage.liveLayers[overlay.Name]; existing != nil && existing.isOverlay && existing.template == templateName && !sceneOverridesPointer {
+			state.mounted = existing.mounted
+			if existing.mounted {
+				keepDomNames = append(keepDomNames, overlay.Name)
+			}
+		}
+		if !sceneOverridesPointer || overlay.Name != script.BuiltinPointer {
+			nextLayers[overlay.Name] = state
+		}
+	}
+
+	var browserLayer *script.Layer
+	browserZ := 20
+	for index := range scene.Layers {
+		layer := scene.Layers[index]
+		zIndex := 10 + index
+		if layer.Keep != "" {
+			if existing := stage.liveLayers[layer.Keep]; existing != nil {
+				copied := stage.cloneLayerState(layer.Keep)
+				copied.zIndex = zIndex
+				copied.isOverlay = false
+				if len(layer.Arguments) > 0 {
+					if copied.arguments == nil {
+						copied.arguments = map[string]any{}
+					}
+					maps.Copy(copied.arguments, layer.Arguments)
+				}
+				if layer.State != "" {
+					copied.state = layer.State
+				}
+				if layer.Show != nil {
+					copied.visible = *layer.Show
+				}
+				if layer.Place != nil {
+					copied.place = layer.Place
+				}
+				nextLayers[layer.Keep] = copied
+				if copied.mounted {
+					keepDomNames = append(keepDomNames, layer.Keep)
+				}
+				continue
+			}
+			if folded, ok := scenePlay.KeptLayers[layer.Keep]; ok {
+				state := &_LayerState{
+					name:      folded.Name,
+					template:  folded.Template,
+					arguments: maps.Clone(folded.Arguments),
+					state:     folded.State,
+					visible:   folded.Visible,
+					place:     folded.Place,
+					zIndex:    zIndex,
+					at:        folded.At,
+				}
+				if len(layer.Arguments) > 0 {
+					if state.arguments == nil {
+						state.arguments = map[string]any{}
+					}
+					maps.Copy(state.arguments, layer.Arguments)
+				}
+				if layer.State != "" {
+					state.state = layer.State
+				}
+				if layer.Show != nil {
+					state.visible = *layer.Show
+				}
+				if layer.Place != nil {
+					state.place = layer.Place
+				}
+				nextLayers[layer.Keep] = state
+				continue
+			}
+			if layer.Keep == stage.browserLayerName || (scene.BrowserLayer() == nil && layer.Browser == nil && layer.Template == "") {
+				copyLayer := layer
+				browserLayer = &copyLayer
+				browserZ = zIndex
+				continue
+			}
+			continue
+		}
+		if layer.Browser != nil {
+			copyLayer := layer
+			browserLayer = &copyLayer
+			browserZ = zIndex
+			continue
+		}
+		stateName := layer.State
+		if stateName == "" {
+			if states := loaded.Templates[layer.Template].States; len(states) > 0 {
+				stateName = states[0]
+			}
+		}
+		nextLayers[layer.Name] = &_LayerState{
+			name:      layer.Name,
+			template:  layer.Template,
+			arguments: maps.Clone(layer.Arguments),
+			state:     stateName,
+			visible:   layer.Visible(),
+			place:     layer.Place,
+			zIndex:    zIndex,
+		}
+	}
+
+	if _, err := stage.call("clearLayers", keepDomNames); err != nil {
 		return err
 	}
-	if screen.Template != nil {
-		if err := performance.setTemplateScreen(screen.Template.TemplateWithSteps); err != nil {
+	stage.liveLayers = nextLayers
+
+	for _, layer := range scene.Layers {
+		name := layer.LayerName()
+		if browserLayer != nil && browserLayer.LayerName() == name {
+			continue
+		}
+		state := stage.liveLayers[name]
+		if state == nil || !state.visible {
+			continue
+		}
+		if err := performance.mountVisibleLayer(state); err != nil {
 			return err
 		}
-	} else if err := performance.setBrowserScreen(*screen.Browser); err != nil {
-		return err
 	}
+
+	if browserLayer == nil {
+		stage.browserLayerName = ""
+		stage.browserIn = ""
+		if _, err := stage.call("hideApp"); err != nil {
+			return err
+		}
+	} else {
+		stage.browserLayerName = browserLayer.LayerName()
+		if browserLayer.Keep == "" {
+			stage.browserIn = ""
+		}
+		if browserLayer.In != nil {
+			stage.browserIn = *browserLayer.In
+		}
+		frameLayer, frameSelector := "", ""
+		if stage.browserIn != "" {
+			frameLayer, frameSelector, _ = script.SplitTarget(stage.browserIn)
+		}
+		if _, err := stage.call("placeApp", frameLayer, frameSelector, browserZ); err != nil {
+			return err
+		}
+		if browserLayer.Browser != nil && browserLayer.Browser.Url != "" && stage.app().URL() != browserLayer.Browser.Url {
+			if _, err := stage.app().Goto(browserLayer.Browser.Url); err != nil {
+				return fault.Wrapf(err, "stage: going to %s", browserLayer.Browser.Url)
+			}
+		}
+		if browserLayer.Browser != nil {
+			if err := performance.hands.AwaitReady(browserLayer.Browser.Ready); err != nil {
+				return err
+			}
+		}
+		if browserLayer.Ready != nil {
+			if err := performance.hands.AwaitReady(browserLayer.Ready); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, state := range stage.liveLayers {
+		if !state.isOverlay || !state.visible {
+			continue
+		}
+		if err := performance.mountVisibleLayer(state); err != nil {
+			return err
+		}
+	}
+
 	_, err := stage.call("afterPaint")
-	return err
+	return fault.Coalesce(err, stage.takePageError())
 }
 
-func (performance *_Performance) setTemplateScreen(template script.TemplateWithSteps) error {
-	stage := performance.hands.stage
-	if _, err := stage.call("hideApp"); err != nil {
-		return err
-	}
-	if _, err := stage.call("hide", "frame"); err != nil {
-		return err
-	}
-	opening := performance.screenPlay.Stretches[0].Steps[0].TemplateChange
-	_, err := stage.call("show", "screen", template.Name, asShown(*opening))
-	return err
-}
-
-func (performance *_Performance) setBrowserScreen(browser script.Browser) error {
-	stage := performance.hands.stage
-	if _, err := stage.call("hide", "screen"); err != nil {
-		return err
-	}
-	if err := performance.setFrame(browser.Frame); err != nil {
-		return err
-	}
-	if browser.Start != "" && stage.app().URL() != browser.Start {
-		if _, err := stage.app().Goto(browser.Start); err != nil {
-			return fault.Wrapf(err, "stage: going to %s", browser.Start)
-		}
-	}
-	return performance.hands.AwaitReady(browser.Ready)
-}
-
-func (performance *_Performance) setFrame(frame *script.Frame) error {
-	stage := performance.hands.stage
-	if frame == nil {
-		if _, err := stage.call("hide", "frame"); err != nil {
+func (performance *_Performance) mountVisibleLayer(state *_LayerState) error {
+	var box any
+	if state.place != nil {
+		placed, err := performance.hands.resolvePlace(*state.place, state.name)
+		if err != nil {
 			return err
 		}
-		_, err := stage.call("placeApp", nil)
-		return err
+		box = placed
 	}
-	template := performance.hands.script.Templates[frame.Template.Name]
-	opening := film.TemplateChange{Arguments: frame.Template.Arguments}
-	if len(template.States) > 0 {
-		opening.State = template.States[0]
+	shown := map[string]any{
+		"args":  nonNilMap(state.arguments),
+		"state": state.state,
 	}
-	if _, err := stage.call("keep", "frame", frame.Template.Name, asShown(opening)); err != nil {
-		return err
+	if state.at != "" {
+		targetBox, err := performance.hands.findTargetBox(state.at, state.name)
+		if err != nil {
+			return err
+		}
+		shown["at"] = targetBox
 	}
-	_, err := stage.call("placeApp", frame.Selector)
+	_, err := performance.hands.stage.call("mountLayer", state.name, state.template, shown, box, state.zIndex)
+	if err == nil {
+		state.mounted = true
+	}
 	return err
 }
 
-func asShown(templateChange film.TemplateChange) map[string]any {
-	args := templateChange.Arguments
-	if args == nil {
-		args = map[string]any{}
-	}
-	return map[string]any{"args": args, "state": templateChange.State}
+func defaultOverlaysOf(loaded script.Script) []film.FoldedLayer {
+	overlays, _ := film.FoldStateBefore(loaded, 0)
+	return overlays
 }
 
 func (performance *_Performance) hurryThrough(stepPlays []film.StepPlay) error {
 	for _, stepPlay := range stepPlays {
 		stepPlay.Caption = ""
-		if err := performance.playStep(stepPlay, script.Hurried); err != nil {
+		if err := performance.runStepPlay(stepPlay, script.Hurried); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position) error {
+func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position, fromOffset time.Duration, toStep *int, toOffset time.Duration) (bool, error) {
 	clock := performance.hands.clock
-	started := clock.Now().Add(-stretch.Steps[from.Step].At)
-	if err := performance.tell(film.Moment{Kind: film.StretchStarted, At: started, Position: from}); err != nil {
-		return err
+	var baseAt time.Duration
+	if from.Step < len(stretch.Steps) {
+		baseAt = stretch.Steps[from.Step].At + fromOffset
 	}
+	started := clock.Now().Add(-baseAt)
+	if err := performance.tell(film.Moment{Kind: film.StretchStarted, At: started, Position: from}); err != nil {
+		return false, err
+	}
+
+	limit := len(stretch.Steps)
+	if toStep != nil && *toStep < limit {
+		limit = *toStep
+	}
+
+	var stopAt time.Duration
+	hasStop := toStep != nil
+	if hasStop {
+		if *toStep < len(stretch.Steps) {
+			stopAt = stretch.Steps[*toStep].At + toOffset
+		} else {
+			stopAt = stretch.Length + toOffset
+		}
+	}
+
 	for step := from.Step; step < len(stretch.Steps); step++ {
+		if hasStop {
+			if performance.scenePlay.IncludeAtStop {
+				if stretch.Steps[step].At > stopAt {
+					break
+				}
+			} else {
+				if toOffset == 0 && step >= limit {
+					break
+				}
+				if toOffset > 0 && stretch.Steps[step].At >= stopAt {
+					break
+				}
+			}
+		}
 		stepPlay := stretch.Steps[step]
-		if err := clock.SleepUntil(performance.hands.ctx, started.Add(stepPlay.At)); err != nil {
-			return err
+		due := started.Add(stepPlay.At)
+		if err := clock.SleepUntil(performance.hands.ctx, due); err != nil {
+			return false, err
 		}
 		if err := performance.tell(film.Moment{Kind: film.StepStarted, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: step}}); err != nil {
-			return err
+			return false, err
 		}
-		if err := performance.playStep(stepPlay, script.InTime); err != nil {
-			return err
+		if err := performance.runStepPlay(stepPlay, script.InTime); err != nil {
+			return false, err
 		}
 	}
+
+	if hasStop {
+		if err := clock.SleepUntil(performance.hands.ctx, started.Add(stopAt)); err != nil {
+			return false, err
+		}
+		if err := performance.tell(film.Moment{Kind: film.StretchEnded, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: *toStep}}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	if err := clock.SleepUntil(performance.hands.ctx, started.Add(stretch.Length)); err != nil {
-		return err
+		return false, err
 	}
-	return performance.hands.Rest(stretch.Linger)
+	if err := performance.hands.Rest(stretch.Linger); err != nil {
+		return false, err
+	}
+	if err := performance.tell(film.Moment{Kind: film.StretchEnded, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: len(stretch.Steps)}}); err != nil {
+		return false, err
+	}
+	return false, nil
 }
 
-func (performance *_Performance) playStep(stepPlay film.StepPlay, pace script.Pace) error {
-	stage := performance.hands.stage
-	if performance.screenPlay.BurnCaptions {
-		if _, err := stage.call("caption", stepPlay.Caption); err != nil {
+func (performance *_Performance) runStepPlay(stepPlay film.StepPlay, pace script.Pace) error {
+	if stepPlay.Speaks && performance.scenePlay.Captions.Burns() && pace == script.InTime {
+		if _, err := performance.hands.stage.call("setCaption", performance.scenePlay.Captions.Template, stepPlay.Caption); err != nil {
 			return err
 		}
 	}
-	if stepPlay.TemplateChange != nil {
-		if _, err := stage.call("change", "screen", asShown(*stepPlay.TemplateChange)); err != nil {
-			return err
-		}
+	if len(stepPlay.Branches) > 0 {
+		return performance.runBranches(stepPlay.Branches, pace)
 	}
-	if err := performance.showInlay(stepPlay.InlayPlay); err != nil {
-		return err
-	}
-	for _, action := range stepPlay.Actions {
-		if err := performance.perform(action, pace); err != nil {
-			return err
-		}
-	}
-	return nil
+	return performance.runSingleStep(stepPlay.Step, pace)
 }
 
-func (performance *_Performance) perform(action script.Action, pace script.Pace) error {
-	act := action.Act()
-	if action.Sound != nil && pace == script.InTime {
-		started := performance.hands.clock.Now()
-		for _, since := range act.SoundsAt() {
-			sounded := film.Moment{Kind: film.ActionSounded, At: started.Add(since), SoundCue: *action.Sound}
+func (performance *_Performance) runBranches(branches []script.Branch, pace script.Pace) error {
+	if len(branches) == 1 {
+		for _, step := range branches[0].Steps {
+			if err := performance.runSingleStep(step, pace); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(performance.hands.ctx)
+	defer cancel()
+	var waitGroup sync.WaitGroup
+	var lock sync.Mutex
+	var firstErr error
+	for _, branch := range branches {
+		branch := branch
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			childHands := performance.hands
+			childHands.ctx = ctx
+			childPerf := &_Performance{hands: childHands, scenePlay: performance.scenePlay, tell: performance.tell}
+			for _, step := range branch.Steps {
+				if err := childPerf.runSingleStep(step, pace); err != nil {
+					lock.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					lock.Unlock()
+					return
+				}
+			}
+		}()
+	}
+	waitGroup.Wait()
+	return firstErr
+}
+
+func (performance *_Performance) runSingleStep(step script.Step, pace script.Pace) error {
+	switch {
+	case step.Anchor != nil:
+		return nil
+	case step.Play != nil:
+		if pace == script.InTime {
+			sounded := film.Moment{Kind: film.ActionSounded, At: performance.hands.clock.Now(), SoundCue: step.Play.AsSoundCue()}
 			if err := performance.tell(sounded); err != nil {
 				return err
 			}
 		}
-	}
-	return act.PerformWith(performance.hands, pace)
-}
-
-func (performance *_Performance) showInlay(inlayPlay *film.InlayPlay) error {
-	stage := performance.hands.stage
-	switch {
-	case inlayPlay == nil:
-		performance.inlayStep = noInlay
-		_, err := stage.call("hide", "inlay")
-		return err
-	case inlayPlay.Step == performance.inlayStep:
-		_, err := stage.call("change", "inlay", asShown(inlayPlay.TemplateChange))
-		return err
-	}
-	surroundings := _Surroundings{stage: stage.size}
-	if inlayPlay.Inlay.Selector != "" {
-		anchor, exists, err := performance.hands.findBox(inlayPlay.Inlay.Selector)
-		if err != nil || !exists {
-			return err
+		return nil
+	case step.Act() != nil:
+		act := step.Act()
+		if step.Type != nil && step.Type.Sound != nil && pace == script.InTime {
+			started := performance.hands.clock.Now()
+			for _, since := range act.SoundsAt() {
+				sounded := film.Moment{Kind: film.ActionSounded, At: started.Add(since), SoundCue: *step.Type.Sound}
+				if err := performance.tell(sounded); err != nil {
+					return err
+				}
+			}
 		}
-		surroundings.anchor = &anchor
+		return act.PerformWith(performance.hands, pace)
 	}
-	performance.inlayStep = inlayPlay.Step
-	if _, err := stage.call("placeInlay", placeInlay(inlayPlay.Inlay, surroundings)); err != nil {
-		return err
-	}
-	_, err := stage.call("show", "inlay", inlayPlay.Inlay.Template.Name, asShown(inlayPlay.TemplateChange))
-	return err
+	return nil
 }

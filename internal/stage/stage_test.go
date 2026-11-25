@@ -83,112 +83,147 @@ templates:
     jsx: ../mfs/broken.tsx
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
   captions: {burn: %t, file: false}
-  screens:
-    - template:
-        name: swatch
-        steps:
-          - say: "Red red red."
-          - say: "Blue blue blue."
-            state: blue
-    - browser:
-        start: ${config.app + "/click"}
-        ready: "#go"
-        steps:
-          - say: "Now the pointer goes to the button and clicks it."
-            actions:
-              - pointer: {visible: true, selector: "#go"}
-              - emit: {event: click, selector: "#go"}
-              - wait: {duration: 0s, ready: "#done"}
-    - browser:
-        start: ${config.app + "/type"}
-        ready: "#name"
-        steps:
-          - say: "Typing."
-            actions:
-              - emit: {event: click, selector: "#name"}
-              - emit: {event: type, text: "abc"}
-    - browser:
-        start: ${config.app + "/plain"}
-        frame:
-          template: {name: window}
-          selector: "#viewport"
-        ready: "#anchor"
-        steps:
-          - say: "Framed."
-    - browser:
-        start: ${config.app + "/plain"}
-        ready: "#anchor"
-        steps:
-          - inlay:
-              selector: "#anchor"
-              size: {width: 200, height: 80}
-              position:
-                popover: {side: above}
-              template:
-                name: callout
-                args: {text: Look}
-                steps:
-                  - say: "An inlay over the anchor."
-                    linger: 300ms
-          - say: "And now without it."
-    - browser:
-        start: ${config.app + "/late"}
-        steps:
-          - say: "Waiting."
-            actions:
-              - wait: {duration: 0s, ready: "${ (text, url) => text.includes('finished') && url.endsWith('/late') }"}
-    - template:
-        name: broken
-        steps:
-          - say: "Broken."
-    - browser:
-        start: ${config.app + "/click"}
-        ready: "#go"
-        steps:
-          - say: "Click."
-            actions:
-              - pointer: {visible: true, selector: "#go"}
-              - wait: 400ms
-              - emit: {event: click, selector: "#go"}
-                sound: knock:0.3
-    - template:
-        name: swatch
-        steps:
-          - say: "One <knock:wait> two."
-    - browser:
-        start: ${config.app + "/plain"}
-        steps:
-          - say: "Never."
-            actions:
-              - wait: {duration: 0s, ready: "#never"}
-    - browser:
-        start: ${config.app + "/seen"}
-        steps:
-          - say: "Seen."
-    - browser:
-        start: ${config.app + "/type"}
-        ready: "#name"
-        steps:
-          - say: "Typing aloud, key by key."
-            actions:
-              - emit: {event: click, selector: "#name"}
-              - emit: {event: type, text: "abc"}
-                sound: knock:0.2
-    - browser:
-        start: ${config.app + "/type"}
-        ready: "#name"
-        steps:
-          - say: "First."
-            actions:
-              - emit: {event: click, selector: "#name"}
-          - say: "A b c."
-            actions:
-              - emit: {event: type, text: "abc", aloud: true}
-                sound: knock:0.2
+  scenes:
+    - id: swatch
+      layers:
+        - name: card
+          template: swatch
+      steps:
+        - say: "Red red red."
+        - layer: {name: card, state: blue}
+        - say: "Blue blue blue."
+    - id: click
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/click"}
+            ready: "#go"
+      steps:
+        - parallel:
+            - say: "Now the pointer goes to the button and clicks it."
+            - steps:
+                - layer: {name: pointer, show: true, at: "app #go"}
+                - click: "#go"
+                - wait: {ready: "#done"}
+    - id: type
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/type"}
+            ready: "#name"
+      steps:
+        - parallel:
+            - say: "Typing."
+            - steps:
+                - click: "#name"
+                - type: "abc"
+    - id: framed
+      layers:
+        - name: frame
+          template: window
+        - name: app
+          browser:
+            url: ${config.app + "/plain"}
+            ready: "#anchor"
+          in: "frame #viewport"
+      steps:
+        - say: "Framed."
+    - id: popover
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/plain"}
+            ready: "#anchor"
+        - name: note
+          template: callout
+          show: false
+          args: {text: Look}
+          place: {popover: {side: above, of: "app #anchor"}, size: {width: 200, height: 80}}
+      steps:
+        - layer: {name: note, show: true}
+        - say: "An inlay over the anchor."
+        - wait: 300ms
+        - layer: {name: note, show: false}
+        - say: "And now without it."
+    - id: late
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/late"}
+      steps:
+        - parallel:
+            - say: "Waiting."
+            - wait: {ready: "${ (text, url) => text.includes('finished') && url.endsWith('/late') }"}
+    - id: broken
+      layers:
+        - name: bad
+          template: broken
+      steps:
+        - say: "Broken."
+    - id: click_sound
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/click"}
+            ready: "#go"
+      steps:
+        - parallel:
+            - say: "Click."
+            - steps:
+                - layer: {name: pointer, show: true, at: "app #go"}
+                - wait: 400ms
+                - click: "#go"
+                - play: knock:0.3
+    - id: inline_sound
+      layers:
+        - name: card
+          template: swatch
+      steps:
+        - say: "One <knock:wait> two."
+    - id: never
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/plain"}
+      steps:
+        - parallel:
+            - say: "Never."
+            - wait: {ready: "#never"}
+    - id: seen
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/seen"}
+      steps:
+        - say: "Seen."
+    - id: type_sound
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/type"}
+            ready: "#name"
+      steps:
+        - parallel:
+            - say: "Typing aloud, key by key."
+            - steps:
+                - click: "#name"
+                - type: {text: "abc", sound: knock:0.2}
+    - id: type_aloud
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/type"}
+            ready: "#name"
+      steps:
+        - parallel:
+            - say: "First."
+            - click: "#name"
+        - parallel:
+            - say: "A b c."
+            - type: {text: "abc", aloud: true, sound: knock:0.2}
 `
 
 type _RecordedPicture struct {
@@ -278,41 +313,41 @@ func openStage(test *testing.T, burnCaptions bool) _Opened {
 	return _Opened{ctx: ctx, loaded: loaded, stage: stage}
 }
 
-func (opened _Opened) plan(test *testing.T, screen int) film.ScreenPlay {
+func (opened _Opened) plan(test *testing.T, scene int) film.ScenePlay {
 	test.Helper()
-	plannedScreen, err := film.PlanScreen(opened.ctx, opened.loaded.Moviefilm.Screens[screen])
+	plannedScene, err := film.PlanScene(opened.ctx, scene, opened.loaded.Moviefilm.Scenes[scene])
 	if err != nil {
 		test.Fatal(err)
 	}
-	return plannedScreen.ScreenPlay
+	return plannedScene.ScenePlay
 }
 
-func (opened _Opened) play(screenPlay film.ScreenPlay) (_Filmed, error) {
+func (opened _Opened) play(scenePlay film.ScenePlay) (_Filmed, error) {
 	filmed := _Filmed{recorded: &_RecordedPicture{}}
 	started := time.Now()
 	var err error
-	filmed.played, err = opened.stage.PlayScreen(opened.ctx, screenPlay, filmed.recorded)
+	filmed.played, err = opened.stage.PlayScene(opened.ctx, scenePlay, filmed.recorded)
 	filmed.took = time.Since(started)
 	return filmed, err
 }
 
-func playScreen(test *testing.T, screen int, burnCaptions bool) (_Filmed, error) {
+func playScene(test *testing.T, scene int, burnCaptions bool) (_Filmed, error) {
 	test.Helper()
 	opened := openStage(test, burnCaptions)
-	return opened.play(opened.plan(test, screen))
+	return opened.play(opened.plan(test, scene))
 }
 
-func mustPlayScreen(test *testing.T, screen int) _Filmed {
+func mustPlayScene(test *testing.T, scene int) _Filmed {
 	test.Helper()
-	filmed, err := playScreen(test, screen, false)
+	filmed, err := playScene(test, scene, false)
 	if err != nil {
 		test.Fatal(err)
 	}
 	return filmed
 }
 
-func TestATemplateScreenShowsItsStateAtEachStep(test *testing.T) {
-	filmed := mustPlayScreen(test, 0)
+func TestATemplateSceneShowsItsStateAtEachStep(test *testing.T) {
+	filmed := mustPlayScene(test, 0)
 
 	if first := filmed.recorded.colorAt(test, 0, 320, 100); !isRed(first) {
 		test.Errorf("the first frame is %v, not red", first)
@@ -322,15 +357,15 @@ func TestATemplateScreenShowsItsStateAtEachStep(test *testing.T) {
 	}
 }
 
-func TestAPlayedScreenLastsAsLongAsItsSpeech(test *testing.T) {
-	filmed := mustPlayScreen(test, 0)
+func TestAPlayedSceneLastsAsLongAsItsSpeech(test *testing.T) {
+	filmed := mustPlayScene(test, 0)
 
 	spoken := 28 * 60 * time.Millisecond
 	if len(filmed.played.StretchStarts) != 1 || filmed.played.StretchStarts[0] < 0 || filmed.played.StretchStarts[0] > 500*time.Millisecond {
 		test.Errorf("the stretch started at %v", filmed.played.StretchStarts)
 	}
 	if filmed.played.Length < spoken || filmed.played.Length > spoken+time.Second {
-		test.Errorf("the screen lasted %s for a speech of %s", filmed.played.Length, spoken)
+		test.Errorf("the scene lasted %s for a speech of %s", filmed.played.Length, spoken)
 	}
 	frames := filmed.recorded.frames
 	if filmedFor := frames[len(frames)-1].At; filmedFor < spoken || filmedFor > spoken+time.Second {
@@ -339,7 +374,7 @@ func TestAPlayedScreenLastsAsLongAsItsSpeech(test *testing.T) {
 }
 
 func TestTheBlueStateComesWhenItsFirstWordIsSpoken(test *testing.T) {
-	filmed := mustPlayScreen(test, 0)
+	filmed := mustPlayScene(test, 0)
 
 	blueStep := filmed.played.StretchStarts[0] + 13*60*time.Millisecond
 	frames := filmed.recorded.frames
@@ -355,8 +390,8 @@ func TestTheBlueStateComesWhenItsFirstWordIsSpoken(test *testing.T) {
 	}
 }
 
-func TestABrowserScreenClicksWhereTheScriptSays(test *testing.T) {
-	filmed := mustPlayScreen(test, 1)
+func TestABrowserSceneClicksWhereTheScriptSays(test *testing.T) {
+	filmed := mustPlayScene(test, 1)
 
 	if first := filmed.recorded.colorAt(test, 0, 500, 100); !isYellow(first) {
 		test.Errorf("the page starts %v, not yellow", first)
@@ -367,7 +402,7 @@ func TestABrowserScreenClicksWhereTheScriptSays(test *testing.T) {
 }
 
 func TestThePointerIsDrawnOnTheElementItPointsAt(test *testing.T) {
-	filmed := mustPlayScreen(test, 1)
+	filmed := mustPlayScene(test, 1)
 
 	if first := filmed.recorded.colorAt(test, 0, 255, 232); isDark(first) {
 		test.Errorf("the pointer is on the button before it was shown")
@@ -378,7 +413,7 @@ func TestThePointerIsDrawnOnTheElementItPointsAt(test *testing.T) {
 }
 
 func TestTypedTextGoesIntoThePage(test *testing.T) {
-	filmed := mustPlayScreen(test, 2)
+	filmed := mustPlayScene(test, 2)
 
 	if last := filmed.recorded.colorAt(test, -1, 500, 100); !isBlue(last) {
 		test.Errorf("after typing the page is %v, not blue", last)
@@ -386,7 +421,7 @@ func TestTypedTextGoesIntoThePage(test *testing.T) {
 }
 
 func TestAFrameSetsThePageIntoItsElement(test *testing.T) {
-	filmed := mustPlayScreen(test, 3)
+	filmed := mustPlayScene(test, 3)
 
 	if corner := filmed.recorded.colorAt(test, -1, 50, 50); !isRed(corner) {
 		test.Errorf("the corner is %v, not the frame", corner)
@@ -399,46 +434,46 @@ func TestAFrameSetsThePageIntoItsElement(test *testing.T) {
 	}
 }
 
-func TestAnInlayShowsOverItsAnchorOnlyWhileItsStepsPlay(test *testing.T) {
-	filmed := mustPlayScreen(test, 4)
+func TestAPopoverLayerShowsOverItsAnchorOnlyWhileShown(test *testing.T) {
+	filmed := mustPlayScene(test, 4)
 
 	overTheAnchor := func(frame int) bool { return isMagenta(filmed.recorded.colorAt(test, frame, 250, 150)) }
 	if !filmed.recorded.hasFrameWith(test, overTheAnchor) {
-		test.Errorf("no frame shows the inlay above its anchor")
+		test.Errorf("no frame shows the popover above its anchor")
 	}
 	if overTheAnchor(len(filmed.recorded.frames) - 1) {
-		test.Errorf("the inlay is still there in the last frame")
+		test.Errorf("the popover is still there in the last frame")
 	}
 }
 
-func TestAnInlayCoversOnlyItsOwnBox(test *testing.T) {
-	filmed := mustPlayScreen(test, 4)
+func TestAPopoverLayerCoversOnlyItsOwnBox(test *testing.T) {
+	filmed := mustPlayScene(test, 4)
 
 	for frame := range filmed.recorded.frames {
 		if !isMagenta(filmed.recorded.colorAt(test, frame, 250, 150)) {
 			continue
 		}
 		if beside := filmed.recorded.colorAt(test, frame, 100, 150); !isYellow(beside) {
-			test.Fatalf("left of the inlay the picture is %v, not the page", beside)
+			test.Fatalf("left of the popover the picture is %v, not the page", beside)
 		}
 		if below := filmed.recorded.colorAt(test, frame, 250, 300); !isYellow(below) {
 			test.Fatalf("below the anchor the picture is %v, not the page", below)
 		}
 		return
 	}
-	test.Fatal("no frame shows the inlay")
+	test.Fatal("no frame shows the popover")
 }
 
 func TestAReadyFunctionIsAskedAsThePageChanges(test *testing.T) {
-	filmed := mustPlayScreen(test, 5)
+	filmed := mustPlayScene(test, 5)
 
 	if filmed.played.Length < 250*time.Millisecond {
-		test.Errorf("the screen ended after %s, before the page said it had finished", filmed.played.Length)
+		test.Errorf("the scene ended after %s, before the page said it had finished", filmed.played.Length)
 	}
 }
 
 func TestBurnedCaptionsAreDrawnWhileTheirSayIsSpoken(test *testing.T) {
-	filmed, err := playScreen(test, 0, true)
+	filmed, err := playScene(test, 0, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -449,15 +484,15 @@ func TestBurnedCaptionsAreDrawnWhileTheirSayIsSpoken(test *testing.T) {
 }
 
 func TestWithoutBurnedCaptionsNoCaptionIsDrawn(test *testing.T) {
-	filmed := mustPlayScreen(test, 0)
+	filmed := mustPlayScene(test, 0)
 
 	if filmed.recorded.hasFrameWith(test, func(frame int) bool { return isDark(filmed.recorded.colorAt(test, frame, 320, 309)) }) {
 		test.Errorf("a caption box was drawn")
 	}
 }
 
-func TestATemplateThatThrowsFailsTheScreen(test *testing.T) {
-	_, err := playScreen(test, 6, false)
+func TestATemplateThatThrowsFailsTheScene(test *testing.T) {
+	_, err := playScene(test, 6, false)
 
 	if err == nil || !strings.Contains(err.Error(), "broken on purpose") {
 		test.Errorf("expected the template's own error, got %v", err)
@@ -465,7 +500,7 @@ func TestATemplateThatThrowsFailsTheScreen(test *testing.T) {
 }
 
 func TestAnActionThatStartsASoundSaysWhenItStarted(test *testing.T) {
-	filmed := mustPlayScreen(test, 7)
+	filmed := mustPlayScene(test, 7)
 
 	actionSounds := filmed.played.ActionSounds
 	if len(actionSounds) != 1 || actionSounds[0].SoundCue != (script.SoundCue{Sound: "knock", Volume: 0.3}) {
@@ -494,16 +529,16 @@ func TestTheCaptionStaysWhileItsStepWaitsForASound(test *testing.T) {
 		}
 	}
 	if spoken := 7 * 60 * time.Millisecond; filmed.played.Length < spoken+500*time.Millisecond {
-		test.Errorf("the screen lasted %s, less than its speech and its sound", filmed.played.Length)
+		test.Errorf("the scene lasted %s, less than its speech and its sound", filmed.played.Length)
 	}
 }
 
-func TestAScreenPlayedFromALaterStepHurriesThroughTheStepsBeforeIt(test *testing.T) {
+func TestAScenePlayedFromALaterStepHurriesThroughTheStepsBeforeIt(test *testing.T) {
 	opened := openStage(test, false)
-	screenPlay := opened.plan(test, 0)
-	screenPlay.From = film.Position{Stretch: 0, Step: 1}
+	scenePlay := opened.plan(test, 0)
+	scenePlay.From = film.Position{Stretch: 0, Step: 2}
 
-	filmed, err := opened.play(screenPlay)
+	filmed, err := opened.play(scenePlay)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -512,14 +547,14 @@ func TestAScreenPlayedFromALaterStepHurriesThroughTheStepsBeforeIt(test *testing
 	for frame := range frames {
 		at := frames[frame].At
 		if seen := filmed.recorded.colorAt(test, frame, 320, 100); at > 150*time.Millisecond && !isBlue(seen) {
-			test.Fatalf("at %s a screen played from its blue step is %v", at, seen)
+			test.Fatalf("at %s a scene played from its blue step is %v", at, seen)
 		}
 	}
 	if blueSpeech := 15 * 60 * time.Millisecond; filmed.played.Length < blueSpeech || filmed.played.Length > blueSpeech+600*time.Millisecond {
-		test.Errorf("the rest of the screen lasted %s for a speech of %s", filmed.played.Length, blueSpeech)
+		test.Errorf("the rest of the scene lasted %s for a speech of %s", filmed.played.Length, blueSpeech)
 	}
 	var sceneSet, stretchStarted time.Time
-	for moment, err := range opened.stage.Perform(opened.ctx, screenPlay) {
+	for moment, err := range opened.stage.Perform(opened.ctx, scenePlay) {
 		if err != nil {
 			test.Fatal(err)
 		}
@@ -535,14 +570,14 @@ func TestAScreenPlayedFromALaterStepHurriesThroughTheStepsBeforeIt(test *testing
 	}
 }
 
-func TestAScreenPlayedFromItsEndOnlyDoesItsActionsAndDoesNotWaitForItsSpeech(test *testing.T) {
+func TestAScenePlayedFromItsEndOnlyDoesItsActionsAndDoesNotWaitForItsSpeech(test *testing.T) {
 	opened := openStage(test, false)
-	screenPlay := opened.plan(test, 1)
-	screenPlay.From = screenPlay.End()
+	scenePlay := opened.plan(test, 1)
+	scenePlay.From = scenePlay.End()
 	began := time.Now()
 
 	var moments []film.Moment
-	for moment, err := range opened.stage.Perform(opened.ctx, screenPlay) {
+	for moment, err := range opened.stage.Perform(opened.ctx, scenePlay) {
 		if err != nil {
 			test.Fatal(err)
 		}
@@ -553,7 +588,7 @@ func TestAScreenPlayedFromItsEndOnlyDoesItsActionsAndDoesNotWaitForItsSpeech(tes
 		test.Errorf("hurrying through a speech of three seconds took %s", took)
 	}
 	if len(moments) != 1 || moments[0].Kind != film.SceneSet {
-		test.Errorf("a hurried screen told of %+v", moments)
+		test.Errorf("a hurried scene told of %+v", moments)
 	}
 	clicked, err := opened.stage.app().Locator("#done").Count()
 	if err != nil || clicked != 1 {
@@ -561,25 +596,25 @@ func TestAScreenPlayedFromItsEndOnlyDoesItsActionsAndDoesNotWaitForItsSpeech(tes
 	}
 }
 
-func TestOneActionAtATimeIsPerformedOnTheStageWithoutAScreenPlay(test *testing.T) {
+func TestOneActionAtATimeIsPerformedOnTheStageWithoutAScenePlay(test *testing.T) {
 	opened := openStage(test, false)
-	screenPlay := opened.plan(test, 1)
-	screenPlay.From = screenPlay.End()
-	for _, err := range opened.stage.Perform(opened.ctx, screenPlay) {
+	scenePlay := opened.plan(test, 1)
+	scenePlay.From = scenePlay.End()
+	for _, err := range opened.stage.Perform(opened.ctx, scenePlay) {
 		if err != nil {
 			test.Fatal(err)
 		}
 	}
-	browser := opened.loaded.Moviefilm.Screens[1].Browser
+	browserUrl := opened.loaded.Moviefilm.Scenes[1].BrowserLayer().Browser.Url
 
-	if err := opened.stage.Act(opened.ctx, script.GoTo{Address: browser.Start}); err != nil {
+	if err := opened.stage.Act(opened.ctx, script.OpenPage{Url: browserUrl}); err != nil {
 		test.Fatal(err)
 	}
 	if clicked, err := opened.stage.app().Locator("#done").Count(); err != nil || clicked != 0 {
-		test.Fatalf("going to %s again left %d clicks behind, %v", browser.Start, clicked, err)
+		test.Fatalf("going to %s again left %d clicks behind, %v", browserUrl, clicked, err)
 	}
-	for _, action := range browser.Steps[0].Actions {
-		if err := opened.stage.Act(opened.ctx, action.Act()); err != nil {
+	for _, step := range opened.loaded.Moviefilm.Scenes[1].Steps[0].Parallel[1].Steps {
+		if err := opened.stage.Act(opened.ctx, step.Act()); err != nil {
 			test.Fatal(err)
 		}
 	}
@@ -628,15 +663,15 @@ func TestLoadingTheTemplatesNamesTheFilesTheyWereBundledFrom(test *testing.T) {
 
 func TestAResetPageRemembersNothingOfItsEarlierVisit(test *testing.T) {
 	opened := openStage(test, false)
-	screenPlay := opened.plan(test, 10)
-	if first, err := opened.play(screenPlay); err != nil || !isYellow(first.recorded.colorAt(test, -1, 500, 100)) {
+	scenePlay := opened.plan(test, 10)
+	if first, err := opened.play(scenePlay); err != nil || !isYellow(first.recorded.colorAt(test, -1, 500, 100)) {
 		test.Fatalf("the first visit did not show a page that was never seen: %v", err)
 	}
 
 	if err := opened.stage.ResetApp(); err != nil {
 		test.Fatal(err)
 	}
-	again, err := opened.play(screenPlay)
+	again, err := opened.play(scenePlay)
 	if err != nil {
 		test.Fatal(err)
 	}

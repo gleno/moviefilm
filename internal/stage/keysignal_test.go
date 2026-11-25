@@ -30,20 +30,25 @@ templates:
     jsx: ../mfs/listening.tsx
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
   captions: {burn: false, file: false}
-  screens:
-    - browser:
-        start: ${config.app + "/type"}
-        frame: {template: {name: listening}, selector: "#viewport"}
-        steps:
-          - say: "Typed."
-            actions:
-              - emit: {event: click, selector: "#name"}
-              - emit: {event: type, text: "abc"}
-              - emit: {event: key, key: Enter}
+  scenes:
+    - id: typed
+      layers:
+        - name: frame
+          template: listening
+        - name: app
+          browser:
+            url: ${config.app + "/type"}
+          in: "frame #viewport"
+      steps:
+        - parallel:
+            - say: "Typed."
+            - steps:
+                - click: "#name"
+                - type: "abc"
+                - key: Enter
 `
 
 func TestAFrameHearsEveryKeyStruckInThePageItHolds(test *testing.T) {
@@ -71,12 +76,12 @@ func TestAFrameHearsEveryKeyStruckInThePageItHolds(test *testing.T) {
 		test.Fatal(err)
 	}
 	test.Cleanup(func() { stage.Close() })
-	plannedScreen, err := film.PlanScreen(ctx, loaded.Moviefilm.Screens[0])
+	plannedScene, err := film.PlanScene(ctx, 0, loaded.Moviefilm.Scenes[0])
 	if err != nil {
 		test.Fatal(err)
 	}
 
-	if _, err := stage.PlayScreen(ctx, plannedScreen.ScreenPlay, &_RecordedPicture{}); err != nil {
+	if _, err := stage.PlayScene(ctx, plannedScene.ScenePlay, &_RecordedPicture{}); err != nil {
 		test.Fatal(err)
 	}
 

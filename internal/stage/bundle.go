@@ -42,6 +42,50 @@ type _Bundle struct {
 	sources []string
 }
 
+func BundleTemplates(ctx context.Context, loaded script.Script) ([]string, error) {
+	bundle, err := bundleTemplates(ctx, loaded)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkTemplateExports(loaded); err != nil {
+		return nil, err
+	}
+	return bundle.sources, nil
+}
+
+func checkTemplateExports(loaded script.Script) error {
+	workshop := loaded.Workshop()
+	for _, name := range slices.Sorted(maps.Keys(loaded.Templates)) {
+		template := loaded.Templates[name]
+		built := api.Build(api.BuildOptions{
+			AbsWorkingDir: workshop,
+			Metafile:      true,
+			EntryPoints:   []string{template.Jsx},
+			Bundle:        false,
+			Format:        api.FormatESModule,
+			JSX:           api.JSXAutomatic,
+			LogLevel:      api.LogLevelSilent,
+		})
+		if len(built.Errors) > 0 {
+			return fault.Errorf("templates.%s: %s", name, strings.Join(describe(built.Errors), "; "))
+		}
+		var meta struct {
+			Outputs map[string]struct {
+				Exports []string `json:"exports"`
+			} `json:"outputs"`
+		}
+		if err := json.Unmarshal([]byte(built.Metafile), &meta); err != nil {
+			return fault.Wrap(err, "stage: reading template exports")
+		}
+		for _, output := range meta.Outputs {
+			if len(output.Exports) != 1 {
+				return fault.Errorf("templates.%s: exports %d symbols (%v); it must export exactly one component", name, len(output.Exports), output.Exports)
+			}
+		}
+	}
+	return nil
+}
+
 func bundleTemplates(ctx context.Context, loaded script.Script) (_Bundle, error) {
 	workshop := loaded.Workshop()
 	if err := installLibraries(ctx, workshop, librariesOf(loaded)); err != nil {
@@ -99,11 +143,12 @@ func writeEntry(templates map[string]script.Template) string {
 	for index, name := range names {
 		fmt.Fprintf(&entry, "import * as template%d from %q;\n", index, templates[name].Jsx)
 	}
-	entry.WriteString("startStage({")
+	entry.WriteString("const modules = {")
 	for index, name := range names {
 		fmt.Fprintf(&entry, "%q: template%d, ", name, index)
 	}
-	entry.WriteString("});\n")
+	entry.WriteString("};\n")
+	entry.WriteString("if ((window as unknown as { moviefilm?: { updateTemplates: (m: unknown) => void } }).moviefilm) { (window as unknown as { moviefilm: { updateTemplates: (m: unknown) => void } }).moviefilm.updateTemplates(modules); } else { startStage(modules); }\n")
 	return entry.String()
 }
 

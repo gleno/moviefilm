@@ -30,16 +30,17 @@ templates:
     states: [red, blue]
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   density: %v
   fps: 30
   captions: {burn: false, file: false}
-  screens:
-    - template:
-        name: swatch
-        steps:
-          - say: "Red."
+  scenes:
+    - id: dense
+      layers:
+        - name: card
+          template: swatch
+      steps:
+        - say: "Red."
 `
 
 type _Scripted struct {
@@ -78,12 +79,12 @@ func (scripted _Scripted) open(test *testing.T) *Stage {
 
 func (scripted _Scripted) lastFrameFilmedOn(test *testing.T, stage *Stage) script.Size {
 	test.Helper()
-	plannedScreen, err := film.PlanScreen(scripted.ctx, scripted.loaded.Moviefilm.Screens[0])
+	plannedScene, err := film.PlanScene(scripted.ctx, 0, scripted.loaded.Moviefilm.Scenes[0])
 	if err != nil {
 		test.Fatal(err)
 	}
 	recorded := &_RecordedPicture{}
-	if _, err := stage.PlayScreen(scripted.ctx, plannedScreen.ScreenPlay, recorded); err != nil {
+	if _, err := stage.PlayScene(scripted.ctx, plannedScene.ScenePlay, recorded); err != nil {
 		test.Fatal(err)
 	}
 	frame, err := jpeg.DecodeConfig(bytes.NewReader(recorded.frames[len(recorded.frames)-1].Jpeg))
@@ -102,7 +103,7 @@ func pixelsToAPointOn(test *testing.T, stage *Stage) string {
 	return fmt.Sprint(ratio)
 }
 
-func TestAScreenIsFilmedAtTheFilmsDensity(test *testing.T) {
+func TestASceneIsFilmedAtTheFilmsDensity(test *testing.T) {
 	dense := scriptAtDensity(test, 1.5)
 	stage := dense.open(test)
 

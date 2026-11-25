@@ -9,6 +9,7 @@ import (
 	"github.com/gleno/fault"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 )
 
 const filmedQuality = 100
@@ -61,17 +62,19 @@ func (clock *_FrameClock) step() {
 }
 
 type _Camera struct {
-	stage    *Stage
-	picture  film.Picture
-	clock    *_FrameClock
-	lastShot []byte
-	cut      chan struct{}
-	filmed   chan error
-	end      func() (time.Duration, error)
+	stage      *Stage
+	picture    film.Picture
+	clock      *_FrameClock
+	transition *script.Transition
+	fast       bool
+	lastShot   []byte
+	cut        chan struct{}
+	filmed     chan error
+	end        func() (time.Duration, error)
 }
 
-func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, fail context.CancelCauseFunc) (*_Camera, error) {
-	camera := &_Camera{stage: stage, picture: picture, clock: clock, cut: make(chan struct{}), filmed: make(chan error, 1)}
+func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, fail context.CancelCauseFunc) (*_Camera, error) {
+	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, cut: make(chan struct{}), filmed: make(chan error, 1)}
 	camera.end = sync.OnceValues(camera.stop)
 	if err := stage.holdPageClocks(); err != nil {
 		return nil, err
@@ -93,7 +96,7 @@ func (camera *_Camera) open() error {
 	if err := camera.takeFrame(); err != nil {
 		return err
 	}
-	return camera.stage.liftCurtain()
+	return camera.stage.liftCurtain(camera.transition)
 }
 
 func (camera *_Camera) film() error {
@@ -104,8 +107,15 @@ func (camera *_Camera) film() error {
 			return err
 		}
 		camera.clock.step()
-		if !camera.awaits(due) {
+		if !camera.fast && !camera.awaits(due) {
 			return nil
+		}
+		if camera.fast {
+			select {
+			case <-camera.cut:
+				return nil
+			default:
+			}
 		}
 		if err := camera.takeFrame(); err != nil {
 			return err
@@ -114,6 +124,9 @@ func (camera *_Camera) film() error {
 }
 
 func (camera *_Camera) takeFrame() error {
+	if camera.picture == nil {
+		return nil
+	}
 	shot, err := camera.stage.shootFrame()
 	if err != nil {
 		return err
@@ -142,7 +155,10 @@ func (camera *_Camera) stop() (time.Duration, error) {
 	close(camera.cut)
 	filmErr := <-camera.filmed
 	length := camera.clock.length()
-	lastErr := camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+	var lastErr error
+	if camera.picture != nil && len(camera.lastShot) > 0 {
+		lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+	}
 	return length, fault.Coalesce(filmErr, lastErr, camera.stage.letPageClocksLive())
 }
 

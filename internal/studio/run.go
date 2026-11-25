@@ -7,6 +7,7 @@ import (
 	"github.com/gleno/fault"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/stage"
 )
 
@@ -18,13 +19,15 @@ type _Run struct {
 	cancel    context.CancelFunc
 	done      chan struct{}
 
-	at      Position
-	problem string
-	playing *_PlayingStretch
+	at           Position
+	startPoint   film.ResolvedPoint
+	problem      string
+	playing      *_PlayingStretch
+	activeTracks map[string]*film.Track
 }
 
 type _PlayingStretch struct {
-	screen  int
+	scene   int
 	stretch int
 	started time.Time
 }
@@ -65,8 +68,8 @@ func (run *_Run) sounding() []Event {
 		return nil
 	}
 	var sounding []Event
-	if bed := run.show.plannedScreens[playing.screen].Bed; bed != nil {
-		sounding = append(sounding, bedEventOf(*bed))
+	for _, track := range run.show.plannedScenes[playing.scene].Tracks {
+		sounding = append(sounding, trackEventOf(run.show, playing.scene, *track))
 	}
 	return append(sounding, run.show.heardFrom(*playing, run.clock.Now().Sub(playing.started))...)
 }
@@ -84,13 +87,13 @@ func (run *_Run) leave() {
 }
 
 func (run *_Run) perform(ctx context.Context) {
-	err := run.performFrom(ctx, run.at)
+	err := run.performFrom(ctx, run.startPoint)
 	if ctx.Err() != nil {
 		close(run.done)
 		return
 	}
 	if err != nil {
-		run.endBed()
+		run.endAllTracks()
 	}
 	run.situation.lock.Lock()
 	if err != nil {
@@ -101,48 +104,60 @@ func (run *_Run) perform(ctx context.Context) {
 	run.situation.publish()
 }
 
-func (run *_Run) performFrom(ctx context.Context, from Position) error {
+func (run *_Run) performFrom(ctx context.Context, from film.ResolvedPoint) error {
 	show := run.show
-	if len(show.plannedScreens) == 0 {
+	if len(show.plannedScenes) == 0 {
 		return nil
 	}
-	if err := run.stage.ResetApp(); err != nil {
-		return err
-	}
-	for _, screen := range show.browserScreensToHurryBefore(from.Screen) {
-		hurried := show.plannedScreens[screen].ScreenPlay
-		hurried.From = hurried.End()
-		for _, err := range run.stage.Perform(ctx, hurried) {
-			if err != nil {
-				return fault.Wrapf(err, "moviefilm.screens[%d]", screen)
+	if !from.FromLive {
+		if err := run.stage.ResetApp(); err != nil {
+			return err
+		}
+		for _, hurry := range film.BuildHurryScenes(show.loaded, from.SceneIndex) {
+			if err := run.stage.HurryScene(ctx, hurry); err != nil {
+				return fault.Wrapf(err, "moviefilm.scenes[%d]", hurry.SceneIndex)
 			}
 		}
 	}
-	for screen := from.Screen; screen < len(show.plannedScreens); screen++ {
-		screenPlay := show.plannedScreens[screen].ScreenPlay
-		if screen == from.Screen {
-			screenPlay.From = show.beats[screen][from.Beat]
+	for sceneIndex := from.SceneIndex; sceneIndex < len(show.plannedScenes); sceneIndex++ {
+		scenePlay := show.plannedScenes[sceneIndex].ScenePlay
+		if sceneIndex == from.SceneIndex {
+			scenePlay.From = from.Position
+			scenePlay.FromOffset = from.Offset
+			scenePlay.FromLive = from.FromLive
+			overlays, kept := film.FoldStateBefore(show.loaded, sceneIndex)
+			scenePlay.Overlays = overlays
+			scenePlay.KeptLayers = kept
 		}
-		for moment, err := range run.stage.Perform(ctx, screenPlay) {
+		for moment, err := range run.stage.Perform(ctx, scenePlay) {
 			if err != nil {
-				return fault.Wrapf(err, "moviefilm.screens[%d]", screen)
+				return fault.Wrapf(err, "moviefilm.scenes[%d]", sceneIndex)
 			}
-			run.follow(screen, moment)
+			run.follow(sceneIndex, moment)
 		}
 	}
 	return nil
 }
 
-func (run *_Run) follow(screen int, moment film.Moment) {
-	plannedScreen := run.show.plannedScreens[screen]
+func (run *_Run) follow(sceneIndex int, moment film.Moment) {
+	plannedScene := run.show.plannedScenes[sceneIndex]
 	switch moment.Kind {
 	case film.SceneSet:
-		if bed := plannedScreen.Bed; bed != nil && !run.isSounding(bed) {
-			run.situation.audience.tell(bedEventOf(*bed))
+		run.syncTracks(sceneIndex)
+		beat := run.show.nearestBeat(sceneIndex, run.startPoint.Position)
+		if sceneIndex != run.startPoint.SceneIndex {
+			beat = 0
 		}
+		run.situation.lock.Lock()
+		run.at = run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
+		run.situation.lock.Unlock()
 	case film.StretchStarted:
-		playing := _PlayingStretch{screen: screen, stretch: moment.Position.Stretch, started: moment.At}
-		skipped := plannedScreen.ScreenPlay.Stretches[playing.stretch].Steps[moment.Position.Step].At
+		playing := _PlayingStretch{scene: sceneIndex, stretch: moment.Position.Stretch, started: moment.At}
+		var skipped time.Duration
+		steps := plannedScene.ScenePlay.Stretches[playing.stretch].Steps
+		if moment.Position.Step < len(steps) {
+			skipped = steps[moment.Position.Step].At
+		}
 		run.situation.lock.Lock()
 		run.playing = &playing
 		for _, event := range run.show.heardFrom(playing, skipped) {
@@ -151,49 +166,77 @@ func (run *_Run) follow(screen int, moment film.Moment) {
 		run.situation.lock.Unlock()
 		run.situation.publish()
 	case film.StepStarted:
-		if beat, isBeat := run.show.beatOf(screen, moment.Position); isBeat {
+		if beat, isBeat := run.show.beatOf(sceneIndex, moment.Position); isBeat {
 			run.situation.lock.Lock()
-			run.at = Position{Screen: screen, Beat: beat}
+			run.at = run.show.clamp(Position{Scene: sceneIndex, Beat: beat})
 			run.situation.lock.Unlock()
 			run.situation.publish()
 		}
 	case film.ActionSounded:
-		event := eventOf(plannedScreen.CueOf(moment.SoundCue))
+		event := eventOf(plannedScene.CueOf(moment.SoundCue))
 		event.Kind, event.Delay = soundEvent, max(0, moment.At.Sub(run.clock.Now())).Seconds()
 		run.situation.audience.tell(event)
 	}
 }
 
-func (run *_Run) isSounding(bed *film.Bed) bool {
-	return run.playing != nil && run.show.plannedScreens[run.playing.screen].Bed == bed
+func (run *_Run) syncTracks(sceneIndex int) {
+	if run.activeTracks == nil {
+		run.activeTracks = map[string]*film.Track{}
+	}
+	nextByName := map[string]*film.Track{}
+	for _, track := range run.show.plannedScenes[sceneIndex].Tracks {
+		nextByName[track.Name] = track
+	}
+	for name, active := range run.activeTracks {
+		if nextByName[name] != active {
+			run.situation.audience.tell(Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
+			delete(run.activeTracks, name)
+		}
+	}
+	for _, track := range run.show.plannedScenes[sceneIndex].Tracks {
+		if run.activeTracks[track.Name] != track {
+			run.activeTracks[track.Name] = track
+			run.situation.audience.tell(trackEventOf(run.show, sceneIndex, *track))
+		}
+	}
 }
 
-func (run *_Run) endBed() {
-	if run.playing == nil {
-		return
+func (run *_Run) endAllTracks() {
+	for name, active := range run.activeTracks {
+		run.situation.audience.tell(Event{Kind: bedEndEvent, Track: name, Fade: time.Duration(active.Fade.Out).Seconds()})
 	}
-	if bed := run.show.plannedScreens[run.playing.screen].Bed; bed != nil {
-		run.situation.audience.tell(Event{Kind: bedEndEvent, Fade: time.Duration(bed.Fade.Out).Seconds()})
-	}
+	run.activeTracks = nil
 }
 
 func (show *_Show) heardFrom(playing _PlayingStretch, skipped time.Duration) []Event {
-	plannedScreen := show.plannedScreens[playing.screen]
-	heard := plannedScreen.Heard[playing.stretch]
-	voice := eventOf(heard.Voice)
-	voice.Kind, voice.Offset = voiceEvent, skipped.Seconds()
-	for _, placed := range heard.Sounds {
-		if placed.At >= skipped {
-			sound := eventOf(placed.Cue)
-			sound.Kind, sound.Delay = soundEvent, (placed.At - skipped).Seconds()
-			voice.Sounds = append(voice.Sounds, sound)
+	plannedScene := show.plannedScenes[playing.scene]
+	var heardEvents []Event
+	if playing.stretch < len(plannedScene.Heard) {
+		heard := plannedScene.Heard[playing.stretch]
+		voice := eventOf(heard.Voice)
+		voice.Kind, voice.Offset = voiceEvent, skipped.Seconds()
+		for _, placed := range heard.Sounds {
+			if placed.At >= skipped {
+				sound := eventOf(placed.Cue)
+				sound.Kind, sound.Delay = soundEvent, (placed.At - skipped).Seconds()
+				voice.Sounds = append(voice.Sounds, sound)
+			}
+		}
+		if voice.Clip != "" || len(voice.Sounds) > 0 {
+			heardEvents = append(heardEvents, voice)
 		}
 	}
-	heardEvents := []Event{voice}
-	if show.endsItsBed(playing.screen) {
-		left := max(plannedScreen.ScreenPlay.LengthFrom(playing.stretch)-skipped, 0)
-		fade := min(time.Duration(plannedScreen.Bed.Fade.Out), left)
-		heardEvents = append(heardEvents, Event{Kind: bedEndEvent, Delay: (left - fade).Seconds(), Fade: fade.Seconds()})
+	left := max(plannedScene.ScenePlay.LengthFrom(playing.stretch)-skipped, 0)
+	for _, track := range plannedScene.Tracks {
+		if show.endsTrack(playing.scene, track) {
+			fade := min(time.Duration(track.Fade.Out), left)
+			heardEvents = append(heardEvents, Event{
+				Kind:  bedEndEvent,
+				Track: track.Name,
+				Delay: (left - fade).Seconds(),
+				Fade:  fade.Seconds(),
+			})
+		}
 	}
 	return heardEvents
 }
@@ -202,8 +245,26 @@ func eventOf(cue film.Cue) Event {
 	return Event{Clip: keyOf(cue.Clip), Volume: cue.Volume}
 }
 
-func bedEventOf(bed film.Bed) Event {
-	event := eventOf(bed.Cue)
-	event.Kind, event.Loop, event.Fade = bedEvent, bed.Loop, time.Duration(bed.Fade.In).Seconds()
+func trackEventOf(show *_Show, sceneIndex int, track film.Track) Event {
+	event := eventOf(track.Cue)
+	event.Kind = bedEvent
+	event.Track = track.Name
+	event.Loop = track.Loop
+	event.Fade = time.Duration(track.Fade.In).Seconds()
+	clipDuration := time.Duration(show.loaded.Sounds[track.SoundName].Duration)
+	if track.End == script.EndExit && clipDuration > 0 {
+		var spanLength time.Duration
+		for _, candidate := range show.plannedScenes[sceneIndex].Tracks {
+			if candidate.Name == track.Name {
+				spanLength = show.trackSpanLengthFrom(sceneIndex, candidate)
+				break
+			}
+		}
+		if spanLength > clipDuration {
+			event.Delay = (spanLength - clipDuration).Seconds()
+		} else if clipDuration > spanLength {
+			event.Offset = (clipDuration - spanLength).Seconds()
+		}
+	}
 	return event
 }

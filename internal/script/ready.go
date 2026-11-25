@@ -58,3 +58,16 @@ func (script Script) resolveWait(ctx context.Context, written *jaml.Expression) 
 	}
 	return Wait{Duration: duration}, errAsDuration
 }
+
+func (script Script) resolveOpen(ctx context.Context, written *jaml.Expression) (OpenStep, error) {
+	ctx = withConfig(ctx, script.config)
+	openStep, errAsObject := jaml.Resolve[OpenStep](ctx, written)
+	if errAsObject == nil {
+		return openStep, nil
+	}
+	address, errAsText := jaml.Resolve[string](ctx, written)
+	if errAsText == nil {
+		return OpenStep{Url: address}, nil
+	}
+	return OpenStep{}, errAsObject
+}

@@ -10,15 +10,15 @@ import (
 
 func TestTypingIntoAPageThatIsSlowToTakeEachLetterStillTakesAboutAsLongAsPlanned(test *testing.T) {
 	opened := openStage(test, false)
-	screenPlay := opened.plan(test, 2)
-	screenPlay.From = screenPlay.End()
-	for _, err := range opened.stage.Perform(opened.ctx, screenPlay) {
+	scenePlay := opened.plan(test, 2)
+	scenePlay.From = scenePlay.End()
+	for _, err := range opened.stage.Perform(opened.ctx, scenePlay) {
 		if err != nil {
 			test.Fatal(err)
 		}
 	}
-	slowPage := strings.Replace(opened.loaded.Moviefilm.Screens[2].Browser.Start, "/type", "/slow", 1)
-	for _, act := range []script.Act{script.GoTo{Address: slowPage}, script.ClickOn{Selector: "#name"}} {
+	slowPage := strings.Replace(opened.loaded.Moviefilm.Scenes[2].BrowserLayer().Browser.Url, "/type", "/slow", 1)
+	for _, act := range []script.Act{script.OpenPage{Url: slowPage}, script.ClickOn{Selector: "#name"}} {
 		if err := opened.stage.Act(opened.ctx, act); err != nil {
 			test.Fatal(err)
 		}
@@ -42,7 +42,7 @@ func TestTypingIntoAPageThatIsSlowToTakeEachLetterStillTakesAboutAsLongAsPlanned
 }
 
 func TestTypingThatSoundsIsHeardAsEachKeyIsStruck(test *testing.T) {
-	filmed := mustPlayScreen(test, 11)
+	filmed := mustPlayScene(test, 11)
 
 	heard := filmed.played.ActionSounds
 	if len(heard) != 3 {
@@ -60,7 +60,7 @@ func TestTypingThatSoundsIsHeardAsEachKeyIsStruck(test *testing.T) {
 }
 
 func TestATypingAloudIsHeardAsTheLettersOfItsStepAreSaid(test *testing.T) {
-	filmed := mustPlayScreen(test, 12)
+	filmed := mustPlayScene(test, 12)
 
 	heard := filmed.played.ActionSounds
 	if len(heard) != 3 {

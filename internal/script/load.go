@@ -37,40 +37,64 @@ func Load(ctx context.Context, path string) (Script, error) {
 	if err != nil {
 		return Script{}, err
 	}
-	script, err := jaml.Resolve[Script](withConfig(ctx, config), document)
+	loaded, err := jaml.Resolve[Script](withConfig(ctx, config), document)
 	if err != nil {
 		return Script{}, fault.Wrap(err, "script: resolving")
 	}
-	script.config = config
-	script.placeBeside(path)
-	return script, script.validate(ctx, written)
+	loaded.config = config
+	loaded.placeBeside(path)
+	if err := loaded.validate(ctx, written); err != nil {
+		return Script{}, err
+	}
+	return loaded, nil
 }
 
-func (script Script) ReadAct(ctx context.Context, written string) (Act, error) {
+func (script Script) ReadStep(ctx context.Context, written string) (Step, error) {
 	node, err := parseWritten([]byte(written))
 	if err != nil {
-		return nil, fault.Wrap(err, "action")
+		return Step{}, fault.Wrap(err, "step")
 	}
 	sandbox, err := jaml.MakeTrustedSandbox(ctx)
 	if err != nil {
-		return nil, fault.Wrap(err, "action: making the sandbox")
+		return Step{}, fault.Wrap(err, "step: making the sandbox")
 	}
 	document, err := sandbox.MakeExpressionFromJaml(ctx, written)
 	if err != nil {
-		return nil, fault.Wrap(err, "action: parsing")
+		return Step{}, fault.Wrap(err, "step: parsing")
 	}
-	action, err := jaml.Resolve[Action](withConfig(ctx, script.config), document)
+	step, err := jaml.Resolve[Step](withConfig(ctx, script.config), document)
 	if err != nil {
-		return nil, fault.Wrap(err, "action: resolving")
+		return Step{}, fault.Wrap(err, "step: resolving")
 	}
 	var problems []string
-	place := _Place{path: "action", problems: &problems}
-	reportUnknownKeys(place, _Written{node: node, shape: reflect.TypeFor[Action]()})
-	act := _Check{ctx: ctx, script: script}.action(place, action)
-	if len(problems) > 0 {
-		return nil, fault.Errorf("%s", strings.Join(problems, "; "))
+	place := _Place{path: "step", problems: &problems}
+	reportUnknownKeys(place, _Written{node: node, shape: reflect.TypeFor[Step]()})
+	check := _Check{ctx: ctx, script: &script}
+	knownLayers := map[string]_SceneLayer{
+		BuiltinPointer: {name: BuiltinPointer, template: check.overlayTemplate(BuiltinPointer), isPointer: true},
 	}
-	return act, nil
+	for _, overlay := range script.Moviefilm.Overlays {
+		knownLayers[overlay.Name] = _SceneLayer{name: overlay.Name, template: overlay.Template, isPointer: overlay.Name == BuiltinPointer}
+	}
+	for _, scene := range script.Moviefilm.Scenes {
+		for _, layer := range scene.Layers {
+			name := layer.LayerName()
+			if layer.Browser != nil {
+				knownLayers[name] = _SceneLayer{name: name, isBrowser: true}
+			} else if layer.Template != "" {
+				knownLayers[name] = _SceneLayer{name: name, template: layer.Template, isPointer: name == BuiltinPointer}
+			}
+		}
+	}
+	sceneState := &_SceneCheck{hasBrowser: true, layers: knownLayers, hiddenArgs: map[string]map[string]any{}, revealed: map[string]bool{}}
+	check.step(place, sceneState, &step, false)
+	if step.Anchor != nil || step.Say != nil || len(step.Parallel) > 0 {
+		place.report("live /act accepts a single layer, play, wait or browser step")
+	}
+	if len(problems) > 0 {
+		return Step{}, fault.Errorf("%s", strings.Join(problems, "; "))
+	}
+	return step, nil
 }
 
 func withConfig(ctx context.Context, config map[string]any) context.Context {
@@ -112,7 +136,7 @@ func readKeysInOrder(mapping *yaml.Node) []string {
 }
 
 func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
-	if mapping.Kind != yaml.MappingNode {
+	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
 	}
 	for index := 0; index+1 < len(mapping.Content); index += 2 {
@@ -126,6 +150,7 @@ func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 func (script *Script) placeBeside(path string) {
 	directory := filepath.Dir(path)
 	script.directory = directory
+	script.path = path
 	beside := func(file string) string {
 		if file == "" || filepath.IsAbs(file) {
 			return file
@@ -136,5 +161,4 @@ func (script *Script) placeBeside(path string) {
 		template.Jsx = beside(template.Jsx)
 		script.Templates[name] = template
 	}
-	script.Moviefilm.Output = beside(script.Moviefilm.Output)
 }

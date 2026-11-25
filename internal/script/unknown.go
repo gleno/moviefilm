@@ -14,18 +14,47 @@ type _Written struct {
 	shape reflect.Type
 }
 
-var expressionShape = reflect.TypeFor[*jaml.Expression]()
+var (
+	expressionShape   = reflect.TypeFor[*jaml.Expression]()
+	audioSettingShape = reflect.TypeFor[AudioSetting]()
+	audioTrackShape   = reflect.TypeFor[AudioTrack]()
+	branchShape       = reflect.TypeFor[Branch]()
+	stepShape         = reflect.TypeFor[Step]()
+)
 
 var shapesWrittenAsExpressions = map[string]reflect.Type{
 	"wait": reflect.TypeFor[Wait](),
+	"open": reflect.TypeFor[OpenStep](),
 }
 
 func reportUnknownKeys(place _Place, written _Written) {
 	node, shape := written.node, written.shape
+	if node == nil {
+		return
+	}
 	if node.Kind == yaml.AliasNode {
 		node = node.Alias
 	}
 	if shape == expressionShape {
+		return
+	}
+	if shape == audioSettingShape {
+		if node.Kind == yaml.MappingNode {
+			reportUnknownKeys(place, _Written{node: node, shape: audioTrackShape})
+		}
+		return
+	}
+	if shape == branchShape {
+		if node.Kind != yaml.MappingNode {
+			return
+		}
+		if findMappingValue(node, "steps") != nil {
+			reportUnknownKeys(place, _Written{node: node, shape: reflect.TypeFor[struct {
+				Steps []Step `json:"steps"`
+			}]()})
+			return
+		}
+		reportUnknownKeys(place, _Written{node: node, shape: stepShape})
 		return
 	}
 	switch shape.Kind() {
@@ -39,10 +68,16 @@ func reportUnknownKeys(place _Place, written _Written) {
 			reportUnknownKeys(place.index(index), _Written{node: item, shape: shape.Elem()})
 		}
 	case reflect.Map:
+		if node.Kind != yaml.MappingNode {
+			return
+		}
 		for _, key := range readKeysInOrder(node) {
 			reportUnknownKeys(place.key(key), _Written{node: findMappingValue(node, key), shape: shape.Elem()})
 		}
 	case reflect.Struct:
+		if node.Kind != yaml.MappingNode {
+			return
+		}
 		shapes := readShapesByKey(shape)
 		for _, key := range readKeysInOrder(node) {
 			keyShape, isKnown := shapes[key]

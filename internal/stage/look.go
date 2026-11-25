@@ -1,10 +1,16 @@
 package stage
 
 import (
+	"context"
+	"encoding/json/v2"
+	"strings"
+	"time"
+
 	"github.com/gleno/fault"
 	"github.com/mxschmitt/playwright-go"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 )
 
 type Side string
@@ -17,6 +23,99 @@ const (
 type Shown struct {
 	Template       string
 	TemplateChange film.TemplateChange
+	Size           *script.Size
+}
+
+type LayerReport struct {
+	Name      string         `json:"name"`
+	Kind      string         `json:"kind"`
+	Visible   bool           `json:"visible"`
+	Box       []int          `json:"box,omitzero"`
+	Opacity   *float64       `json:"opacity,omitzero"`
+	Overflow  map[string]int `json:"overflow,omitzero"`
+	Offscreen map[string]int `json:"offscreen,omitzero"`
+}
+
+type AuditReport struct {
+	Stage         script.Size       `json:"stage"`
+	Layers        []LayerReport     `json:"layers"`
+	Diagnostics   []film.Diagnostic `json:"diagnostics"`
+	PageErrors    []string          `json:"pageErrors"`
+	ConsoleErrors []string          `json:"consoleErrors"`
+}
+
+func (report AuditReport) HardError() error {
+	var messages []string
+	for _, diagnostic := range report.Diagnostics {
+		if diagnostic.Severity == "error" {
+			messages = append(messages, diagnostic.Code+" ("+diagnostic.Layer+"): "+diagnostic.Detail)
+		}
+	}
+	for _, pageErr := range report.PageErrors {
+		messages = append(messages, "page error: "+pageErr)
+	}
+	if len(messages) == 0 {
+		return nil
+	}
+	return fault.Errorf("stage: overlay audit failed: %s", strings.Join(messages, "; "))
+}
+
+func (report AuditReport) WarningError() error {
+	var messages []string
+	for _, diagnostic := range report.Diagnostics {
+		if diagnostic.Severity == "warn" {
+			messages = append(messages, diagnostic.Code+" ("+diagnostic.Layer+"): "+diagnostic.Detail)
+		}
+	}
+	for _, consoleErr := range report.ConsoleErrors {
+		messages = append(messages, "console.error: "+consoleErr)
+	}
+	if len(messages) == 0 {
+		return nil
+	}
+	return fault.Errorf("stage: strict audit failed: %s", strings.Join(messages, "; "))
+}
+
+func (stage *Stage) Audit() (AuditReport, error) {
+	if _, err := stage.call("afterPaint"); err != nil {
+		return AuditReport{}, err
+	}
+	raw, err := stage.call("audit")
+	if err != nil {
+		return AuditReport{}, err
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return AuditReport{}, fault.Wrap(err, "stage: reading audit")
+	}
+	var parsed struct {
+		Stage      script.Size       `json:"stage"`
+		Layers     []LayerReport     `json:"layers"`
+		HardErrors []film.Diagnostic `json:"hardErrors"`
+		Warnings   []film.Diagnostic `json:"warnings"`
+	}
+	if err := json.Unmarshal(encoded, &parsed); err != nil {
+		return AuditReport{}, fault.Wrap(err, "stage: parsing audit")
+	}
+	diagnostics := append(parsed.HardErrors, parsed.Warnings...)
+	if diagnostics == nil {
+		diagnostics = []film.Diagnostic{}
+	}
+	pageErrors := stage.takePageErrors()
+	if pageErrors == nil {
+		pageErrors = []string{}
+	}
+	consoleErrors := stage.ConsoleErrors()
+	if consoleErrors == nil {
+		consoleErrors = []string{}
+	}
+	return AuditReport{
+		Stage:         parsed.Stage,
+		Layers:        parsed.Layers,
+		Diagnostics:   diagnostics,
+		PageErrors:    pageErrors,
+		ConsoleErrors: consoleErrors,
+	}, nil
 }
 
 func (stage *Stage) Shot() ([]byte, error) {
@@ -31,6 +130,93 @@ func (stage *Stage) Shot() ([]byte, error) {
 	return shot, fault.Wrap(err, "stage: taking a shot")
 }
 
+func (stage *Stage) ShotWithAudit() ([]byte, AuditReport, error) {
+	shot, err := stage.Shot()
+	if err != nil {
+		return nil, AuditReport{}, err
+	}
+	report, err := stage.Audit()
+	return shot, report, err
+}
+
+func (stage *Stage) CaptureVirtualRange(ctx context.Context, plannedRange film.PlannedRange, every time.Duration) ([]film.Frame, AuditReport, error) {
+	for _, hurry := range plannedRange.HurryScenes {
+		if err := stage.HurryScene(ctx, hurry); err != nil {
+			return nil, AuditReport{}, err
+		}
+	}
+	var sampled []film.Frame
+	var sceneOffset time.Duration
+	var nextSample time.Duration
+	var before film.FilmedScene
+	for _, plannedScene := range plannedRange.Scenes {
+		prepared := plannedScene.After(before)
+		collector := &_SampleCollector{
+			every:      every,
+			sceneStart: sceneOffset,
+			nextSample: &nextSample,
+			sampled:    &sampled,
+		}
+		if err := stage.drawCurtain(prepared.ScenePlay.OpensOn, prepared.ScenePlay.Scene.Transition); err != nil {
+			return nil, AuditReport{}, err
+		}
+		played, err := stage.filmPerformance(ctx, prepared.ScenePlay, collector, true)
+		dropErr := stage.dropCurtain()
+		if err := fault.Coalesce(err, dropErr); err != nil {
+			return nil, AuditReport{}, err
+		}
+		sceneOffset += played.Length
+		before = film.FilmedScene{PlannedScene: plannedScene, Played: played}
+	}
+	report, err := stage.Audit()
+	return sampled, report, err
+}
+
+type _SampleCollector struct {
+	every      time.Duration
+	sceneStart time.Duration
+	nextSample *time.Duration
+	sampled    *[]film.Frame
+	lastFrame  film.Frame
+	hasFrame   bool
+}
+
+func (collector *_SampleCollector) WriteFrame(frame film.Frame) error {
+	globalAt := collector.sceneStart + frame.At
+	collector.lastFrame = film.Frame{Jpeg: frame.Jpeg, At: globalAt}
+	collector.hasFrame = true
+	if collector.every <= 0 {
+		return nil
+	}
+	if globalAt >= *collector.nextSample {
+		*collector.sampled = append(*collector.sampled, collector.lastFrame)
+		for *collector.nextSample <= globalAt {
+			*collector.nextSample += collector.every
+		}
+	}
+	return nil
+}
+
+func (collector *_SampleCollector) Close() error { return nil }
+
+func (stage *Stage) CaptureVirtualPoint(ctx context.Context, hurryScenes []film.ScenePlay, target film.ScenePlay) ([]byte, AuditReport, error) {
+	for _, hurry := range hurryScenes {
+		if err := stage.HurryScene(ctx, hurry); err != nil {
+			return nil, AuditReport{}, err
+		}
+	}
+	stopPos := target.From
+	stopOffset := target.FromOffset
+	target.FromOffset = 0
+	target.To = &stopPos
+	target.ToOffset = &stopOffset
+	target.IncludeAtStop = true
+	if _, err := stage.filmPerformance(ctx, target, nil, true); err != nil {
+		return nil, AuditReport{}, err
+	}
+	return stage.ShotWithAudit()
+}
+
 const forgetStored = `() => {
 	try {
 		localStorage.clear();
@@ -39,8 +225,10 @@ const forgetStored = `() => {
 }`
 
 func (stage *Stage) ResetApp() error {
-	if _, err := stage.app().Evaluate(forgetStored); err != nil {
-		return fault.Wrap(err, "stage: clearing what the page stored")
+	if app := stage.app(); app != nil {
+		if _, err := app.Evaluate(forgetStored); err != nil {
+			return fault.Wrap(err, "stage: clearing what the page stored")
+		}
 	}
 	if err := stage.page.Context().ClearCookies(); err != nil {
 		return fault.Wrap(err, "stage: clearing the cookies")
@@ -50,18 +238,29 @@ func (stage *Stage) ResetApp() error {
 }
 
 func (stage *Stage) ShowAlone(shown Shown) error {
-	for _, layer := range []string{"frame", "inlay"} {
-		if _, err := stage.call("hide", layer); err != nil {
-			return err
-		}
+	if _, err := stage.call("clearLayers", []string{}); err != nil {
+		return err
 	}
 	if _, err := stage.call("hideApp"); err != nil {
 		return err
 	}
-	if _, err := stage.call("caption", ""); err != nil {
+	if _, err := stage.call("setCaption", "", ""); err != nil {
 		return err
 	}
-	if _, err := stage.call("show", "screen", shown.Template, asShown(shown.TemplateChange)); err != nil {
+	var box any
+	if shown.Size != nil && shown.Size.Width > 0 && shown.Size.Height > 0 {
+		box = _Box{
+			X:      float64(stage.size.Width-shown.Size.Width) / 2,
+			Y:      float64(stage.size.Height-shown.Size.Height) / 2,
+			Width:  float64(shown.Size.Width),
+			Height: float64(shown.Size.Height),
+		}
+	}
+	payload := map[string]any{
+		"args":  nonNilMap(shown.TemplateChange.Arguments),
+		"state": shown.TemplateChange.State,
+	}
+	if _, err := stage.call("mountLayer", "preview", shown.Template, payload, box, 100); err != nil {
 		return err
 	}
 	return stage.takePageError()

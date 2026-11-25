@@ -254,10 +254,10 @@ func TestASoundPlacedNearTheEndOfAChunkRingsIntoTheNext(test *testing.T) {
 }
 
 func TestABackgroundSharedByNeighbouringChunksPlaysThroughAndEndsWithThem(test *testing.T) {
-	music := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
+	music := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
 	output := assemble(test,
-		film.Chunk{PictureFile: recordStill(test, "first", 2*time.Second), Length: 2 * time.Second, Bed: music},
-		film.Chunk{PictureFile: recordStill(test, "second", time.Second), Length: time.Second, Bed: music},
+		film.Chunk{PictureFile: recordStill(test, "first", 2*time.Second), Length: 2 * time.Second, Tracks: []*film.Track{music}},
+		film.Chunk{PictureFile: recordStill(test, "second", time.Second), Length: time.Second, Tracks: []*film.Track{music}},
 		film.Chunk{PictureFile: recordStill(test, "third", time.Second), Length: time.Second},
 	)
 
@@ -282,8 +282,8 @@ func meanVolumeBetween(test *testing.T, path string, from string, to string) flo
 }
 
 func TestABackgroundThatDoesNotLoopPlaysOnce(test *testing.T) {
-	jingle := &film.Bed{Cue: film.Cue{Clip: makeTone(900 * time.Millisecond), Volume: 1}}
-	output := assemble(test, film.Chunk{PictureFile: recordStill(test, "only", 3*time.Second), Length: 3 * time.Second, Bed: jingle})
+	jingle := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(900 * time.Millisecond), Volume: 1}}
+	output := assemble(test, film.Chunk{PictureFile: recordStill(test, "only", 3*time.Second), Length: 3 * time.Second, Tracks: []*film.Track{jingle}})
 
 	silences := hear(test, output, "0.3").silences
 	if len(silences) != 1 || !near(silences[0][0], 0.9) {
@@ -292,11 +292,11 @@ func TestABackgroundThatDoesNotLoopPlaysOnce(test *testing.T) {
 }
 
 func TestABackgroundIsAsLoudAsItsVolumeSays(test *testing.T) {
-	full := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
-	half := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 0.5}, Loop: true}
+	full := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
+	half := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 0.5}, Loop: true}
 
-	loud := meanVolumeBetween(test, assemble(test, film.Chunk{PictureFile: recordStill(test, "loud", 3*time.Second), Length: 3 * time.Second, Bed: full}), "0.5", "2")
-	soft := meanVolumeBetween(test, assemble(test, film.Chunk{PictureFile: recordStill(test, "soft", 3*time.Second), Length: 3 * time.Second, Bed: half}), "0.5", "2")
+	loud := meanVolumeBetween(test, assemble(test, film.Chunk{PictureFile: recordStill(test, "loud", 3*time.Second), Length: 3 * time.Second, Tracks: []*film.Track{full}}), "0.5", "2")
+	soft := meanVolumeBetween(test, assemble(test, film.Chunk{PictureFile: recordStill(test, "soft", 3*time.Second), Length: 3 * time.Second, Tracks: []*film.Track{half}}), "0.5", "2")
 
 	if quieter := loud - soft; quieter < 5 || quieter > 7 {
 		test.Errorf("at half volume the background is %.1f dB quieter, not about 6", quieter)
@@ -315,19 +315,22 @@ func TestEverySoundOfAFilmWithManyIsHeard(test *testing.T) {
 	}
 }
 
-func TestNeighbouringChunksOnOneBedShareOneLayer(test *testing.T) {
-	music := &film.Bed{Cue: film.Cue{Volume: 0.5}}
-	louder := &film.Bed{Cue: film.Cue{Volume: 1}}
-	rain := &film.Bed{Cue: film.Cue{Volume: 0.5}}
-	chunks := []film.Chunk{{Length: 2 * time.Second, Bed: music}, {Length: time.Second, Bed: music}, {Length: time.Second}, {Length: time.Second, Bed: music}, {Length: time.Second, Bed: louder}, {Length: time.Second, Bed: rain}}
+func TestNeighbouringChunksOnNamedTracksShareSpansIndependently(test *testing.T) {
+	music := &film.Track{Name: "bed", Cue: film.Cue{Volume: 0.5}}
+	ambience := &film.Track{Name: "room", Cue: film.Cue{Volume: 0.3}}
+	louder := &film.Track{Name: "bed", Cue: film.Cue{Volume: 1}}
+	chunks := []film.Chunk{
+		{Length: 2 * time.Second, Tracks: []*film.Track{music, ambience}},
+		{Length: time.Second, Tracks: []*film.Track{music}},
+		{Length: time.Second, Tracks: []*film.Track{louder}},
+	}
 
 	spans := spansUnder(chunks)
 
-	expected := []_BedSpan{
-		{bed: music, startOffset: 0, endOffset: 3 * time.Second},
-		{bed: music, startOffset: 4 * time.Second, endOffset: 5 * time.Second},
-		{bed: louder, startOffset: 5 * time.Second, endOffset: 6 * time.Second},
-		{bed: rain, startOffset: 6 * time.Second, endOffset: 7 * time.Second},
+	expected := []_TrackSpan{
+		{track: music, startOffset: 0, endOffset: 3 * time.Second},
+		{track: ambience, startOffset: 0, endOffset: 2 * time.Second},
+		{track: louder, startOffset: 3 * time.Second, endOffset: 4 * time.Second},
 	}
 	if len(spans) != len(expected) {
 		test.Fatalf("expected %d spans, got %+v", len(expected), spans)
@@ -354,11 +357,11 @@ func TestAPlacedSoundIsAsLoudAsItsVolumeSays(test *testing.T) {
 
 func TestABackgroundFadesOnlyAsItsFadeSays(test *testing.T) {
 	second := script.Duration(time.Second)
-	plain := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
-	faded := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true, Fade: script.Fade{In: second, Out: second}}
+	plain := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true}
+	faded := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true, Fade: script.Fade{In: second, Out: second}}
 
-	abrupt := assemble(test, film.Chunk{PictureFile: recordStill(test, "abrupt", 4*time.Second), Length: 4 * time.Second, Bed: plain})
-	gentle := assemble(test, film.Chunk{PictureFile: recordStill(test, "gentle", 4*time.Second), Length: 4 * time.Second, Bed: faded})
+	abrupt := assemble(test, film.Chunk{PictureFile: recordStill(test, "abrupt", 4*time.Second), Length: 4 * time.Second, Tracks: []*film.Track{plain}})
+	gentle := assemble(test, film.Chunk{PictureFile: recordStill(test, "gentle", 4*time.Second), Length: 4 * time.Second, Tracks: []*film.Track{faded}})
 
 	if opening, middle, closing := meanVolumeBetween(test, abrupt, "0.02", "0.25"), meanVolumeBetween(test, abrupt, "1.5", "2.5"), meanVolumeBetween(test, abrupt, "3.7", "3.95"); math.Abs(opening-middle) > 1 || math.Abs(closing-middle) > 1 {
 		test.Errorf("a background without a fade opens at %.1f dB, plays at %.1f dB and closes at %.1f dB", opening, middle, closing)
@@ -369,10 +372,10 @@ func TestABackgroundFadesOnlyAsItsFadeSays(test *testing.T) {
 }
 
 func TestABedSharedByTwoChunksFadesOutOnlyAtTheEndOfTheLast(test *testing.T) {
-	shared := &film.Bed{Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true, Fade: script.Fade{Out: script.Duration(time.Second)}}
+	shared := &film.Track{Name: "bed", Cue: film.Cue{Clip: makeTone(400 * time.Millisecond), Volume: 1}, Loop: true, Fade: script.Fade{Out: script.Duration(time.Second)}}
 	output := assemble(test,
-		film.Chunk{PictureFile: recordStill(test, "first", 2*time.Second), Length: 2 * time.Second, Bed: shared},
-		film.Chunk{PictureFile: recordStill(test, "second", 2*time.Second), Length: 2 * time.Second, Bed: shared},
+		film.Chunk{PictureFile: recordStill(test, "first", 2*time.Second), Length: 2 * time.Second, Tracks: []*film.Track{shared}},
+		film.Chunk{PictureFile: recordStill(test, "second", 2*time.Second), Length: 2 * time.Second, Tracks: []*film.Track{shared}},
 	)
 
 	before, across, closing := meanVolumeBetween(test, output, "1", "1.5"), meanVolumeBetween(test, output, "1.8", "2.2"), meanVolumeBetween(test, output, "3.7", "3.95")
@@ -381,13 +384,31 @@ func TestABedSharedByTwoChunksFadesOutOnlyAtTheEndOfTheLast(test *testing.T) {
 	}
 }
 
-func TestASoundPlacedBeforeItsChunkStartsIsRefusedInPlainWords(test *testing.T) {
-	early := film.PlacedCue{Cue: film.Cue{Clip: makeTone(300 * time.Millisecond), Volume: 1}, At: -7 * time.Millisecond}
-	chunk := film.Chunk{PictureFile: recordStill(test, "early", time.Second), Length: time.Second, PlacedCues: []film.PlacedCue{early}}
+func TestExitAnchoredCueLandsOnCutAndTrimsWhenLongerThanScene(test *testing.T) {
+	riser := &film.Track{Name: "riser", Cue: film.Cue{Clip: makeTone(1500 * time.Millisecond), Volume: 1}, End: script.EndExit}
+	normal := assemble(test, film.Chunk{PictureFile: recordStill(test, "normal", 4*time.Second), Length: 4 * time.Second, Tracks: []*film.Track{riser}})
+	silences := hear(test, normal, "0.3").silences
+	if len(silences) != 1 || !near(silences[0][1], 2.5) {
+		test.Errorf("1.5s exit riser in 4s scene left silences: %v", silences)
+	}
 
-	err := NewFilmAssembler().AssembleFilm(test.Context(), film.Assembly{Output: filepath.Join(test.TempDir(), "film.mp4"), Chunks: []film.Chunk{chunk}})
+	longRiser := &film.Track{Name: "riser", Cue: film.Cue{Clip: makeTone(2500 * time.Millisecond), Volume: 1}, End: script.EndExit}
+	short := assemble(test, film.Chunk{PictureFile: recordStill(test, "short", time.Second), Length: time.Second, Tracks: []*film.Track{longRiser}})
+	if silences := hear(test, short, "0.2").silences; len(silences) != 0 {
+		test.Errorf("2.5s exit riser trimmed into 1s scene should leave no silence, got %v", silences)
+	}
+}
 
-	if err == nil || !strings.Contains(err.Error(), "chunk 0") || !strings.Contains(err.Error(), "7ms before") {
-		test.Errorf("expected the early sound to be named, got %v", err)
+func TestTrimmedMidStretchCuePlaysOnlyItsSlicedWindow(test *testing.T) {
+	sliced := film.PlacedCue{
+		Cue:       film.Cue{Clip: makeTone(3 * time.Second), Volume: 1},
+		At:        0,
+		TrimStart: time.Second,
+		TrimEnd:   2 * time.Second,
+	}
+	output := assemble(test, film.Chunk{PictureFile: recordStill(test, "slice", 3*time.Second), Length: 3 * time.Second, PlacedCues: []film.PlacedCue{sliced}})
+	silences := hear(test, output, "0.3").silences
+	if len(silences) != 1 || !near(silences[0][0], 1.0) {
+		test.Errorf("trimmed 1s slice in 3s scene left silences: %v", silences)
 	}
 }

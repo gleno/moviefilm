@@ -3,23 +3,27 @@ package stage
 import (
 	"bytes"
 	"testing"
+	"time"
+
+	"github.com/gleno/moviefilm/internal/script"
 )
 
 const (
-	closesBlueScreen       = 0
+	closesBlueScene        = 0
 	turnsFromYellowToGreen = 1
 	swatchX, swatchY       = 320, 100
 	framesOfTheOpening     = 6
 )
 
-func TestAScreenOpensOnThePictureTheScreenBeforeItClosedOn(test *testing.T) {
+func TestASceneWithDissolveOpensOnThePictureTheSceneBeforeItClosedOn(test *testing.T) {
 	opened := openStage(test, false)
-	before, err := opened.play(opened.plan(test, closesBlueScreen))
+	before, err := opened.play(opened.plan(test, closesBlueScene))
 	if err != nil {
 		test.Fatal(err)
 	}
 	following := opened.plan(test, turnsFromYellowToGreen)
 	following.OpensOn = before.played.Closing
+	following.Scene.Transition = &script.Transition{Kind: script.TransitionDissolve, Duration: script.Duration(200 * time.Millisecond)}
 
 	after, err := opened.play(following)
 	if err != nil {
@@ -27,21 +31,22 @@ func TestAScreenOpensOnThePictureTheScreenBeforeItClosedOn(test *testing.T) {
 	}
 
 	if first := after.recorded.colorAt(test, 0, swatchX, swatchY); !isBlue(first) {
-		test.Errorf("the first frame is %v, not the blue the screen before closed on", first)
+		test.Errorf("the first frame is %v, not the blue the scene before closed on", first)
 	}
 	if last := after.recorded.colorAt(test, -1, swatchX, swatchY); !isGreen(last) {
 		test.Errorf("the last frame is %v, not the green the page turned", last)
 	}
 }
 
-func TestTheOpeningPictureDissolvesIntoTheScreen(test *testing.T) {
+func TestTheOpeningPictureDissolvesIntoTheScene(test *testing.T) {
 	opened := openStage(test, false)
-	before, err := opened.play(opened.plan(test, closesBlueScreen))
+	before, err := opened.play(opened.plan(test, closesBlueScene))
 	if err != nil {
 		test.Fatal(err)
 	}
 	following := opened.plan(test, turnsFromYellowToGreen)
 	following.OpensOn = before.played.Closing
+	following.Scene.Transition = &script.Transition{Kind: script.TransitionDissolve, Duration: script.Duration(200 * time.Millisecond)}
 
 	after, err := opened.play(following)
 	if err != nil {
@@ -59,8 +64,8 @@ func TestTheOpeningPictureDissolvesIntoTheScreen(test *testing.T) {
 	}
 }
 
-func TestAPlayedScreenKeepsThePictureItClosedOn(test *testing.T) {
-	filmed := mustPlayScreen(test, closesBlueScreen)
+func TestAPlayedSceneKeepsThePictureItClosedOn(test *testing.T) {
+	filmed := mustPlayScene(test, closesBlueScene)
 
 	frames := filmed.recorded.frames
 	if !bytes.Equal(filmed.played.Closing, frames[len(frames)-1].Jpeg) {
@@ -68,10 +73,21 @@ func TestAPlayedScreenKeepsThePictureItClosedOn(test *testing.T) {
 	}
 }
 
-func TestAScreenWithNothingBeforeItOpensOnItsOwnPicture(test *testing.T) {
-	filmed := mustPlayScreen(test, turnsFromYellowToGreen)
+func TestASceneDefaultsToCutOpeningDirectlyOnItsOwnPicture(test *testing.T) {
+	opened := openStage(test, false)
+	before, err := opened.play(opened.plan(test, closesBlueScene))
+	if err != nil {
+		test.Fatal(err)
+	}
+	following := opened.plan(test, turnsFromYellowToGreen)
+	following.OpensOn = before.played.Closing
 
-	if first := filmed.recorded.colorAt(test, 0, swatchX, swatchY); !isYellow(first) {
-		test.Errorf("the first frame is %v, not the yellow page", first)
+	after, err := opened.play(following)
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	if first := after.recorded.colorAt(test, 0, swatchX, swatchY); !isYellow(first) {
+		test.Errorf("the first frame is %v, not the yellow page on a cut", first)
 	}
 }

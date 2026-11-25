@@ -6,22 +6,46 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gleno/fault"
-	"github.com/gleno/jaml"
 	"go.yaml.in/yaml/v3"
 )
 
-type _Check struct {
-	ctx    context.Context
-	script Script
+var identifierPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+
+func IsReservedIdentifier(name string) bool {
+	return name == "start" || name == "end" || name == "here"
 }
 
-func (script Script) validate(ctx context.Context, written *yaml.Node) error {
+type _Check struct {
+	ctx    context.Context
+	script *Script
+}
+
+type _SceneLayer struct {
+	name       string
+	template   string
+	isBrowser  bool
+	isPointer  bool
+	visible    bool
+	arguments  map[string]any
+	hasOverlay bool
+}
+
+type _SceneCheck struct {
+	hasBrowser bool
+	layers     map[string]_SceneLayer
+	hiddenArgs map[string]map[string]any
+	revealed   map[string]bool
+	seenMarks  map[string]string
+}
+
+func (script *Script) validate(ctx context.Context, written *yaml.Node) error {
 	var problems []string
 	root := _Place{problems: &problems}
 	check := _Check{ctx: ctx, script: script}
@@ -117,26 +141,6 @@ func (check _Check) soundMarks(place _Place, say string) {
 	}
 }
 
-func (check _Check) actionSound(place _Place, soundCue *SoundCue) {
-	if soundCue == nil {
-		return
-	}
-	check.sound(place, soundCue.Sound)
-	if soundCue.Waits {
-		place.report("an action does not wait for its sound")
-	}
-}
-
-func (check _Check) background(place _Place, background *Background) {
-	if background == nil {
-		return
-	}
-	check.sound(place.key("sound"), background.Sound)
-	if loudness := background.Loudness(); loudness <= 0 || loudness > 1 {
-		place.key("volume").report("is not above 0 and at most 1")
-	}
-}
-
 func (check _Check) templates(place _Place) {
 	for _, name := range slices.Sorted(maps.Keys(check.script.Templates)) {
 		template := check.script.Templates[name]
@@ -148,31 +152,636 @@ func (check _Check) templates(place _Place) {
 	}
 }
 
+func (check _Check) overlayTemplate(name string) string {
+	for _, overlay := range check.script.Moviefilm.Overlays {
+		if overlay.Name == name {
+			return overlay.Template
+		}
+	}
+	return ""
+}
+
 func (check _Check) moviefilm(place _Place) {
-	moviefilm := check.script.Moviefilm
-	place.requireText("output", moviefilm.Output)
+	moviefilm := &check.script.Moviefilm
 	place.requirePositive("fps", moviefilm.FramesPerSecond)
 	check.size(place.key("size"), moviefilm.Size)
-	check.picture(place, moviefilm)
-	if len(moviefilm.Screens) == 0 {
-		place.report("screens are missing")
+	checkPicture(place, *moviefilm)
+	if moviefilm.Captions.Template != "" {
+		check.templateNamed(place.key("captions").key("template"), moviefilm.Captions.Template)
 	}
-	browserCameBefore := false
-	for index, screen := range moviefilm.Screens {
-		place := place.key("screens").index(index)
-		place.requireExactlyOne(map[string]bool{"template": screen.Template != nil, "browser": screen.Browser != nil})
-		if screen.Template != nil {
-			check.templateWithSteps(place.key("template"), screen.Template.TemplateWithSteps)
-			check.background(place.key("template").key("background"), screen.Template.Background)
+	overlays := check.overlays(place.key("overlays"), moviefilm.Overlays)
+	check.audioMap(place.key("audio"), moviefilm.Audio, false)
+	if len(moviefilm.Scenes) == 0 {
+		place.report("scenes are missing")
+		return
+	}
+	seenMarks := map[string]string{}
+	var previousLayers map[string]_SceneLayer
+	for index := range moviefilm.Scenes {
+		scene := &moviefilm.Scenes[index]
+		scenePlace := place.key("scenes").index(index)
+		previousLayers = check.scene(scenePlace, scene, overlays, previousLayers, seenMarks)
+	}
+}
+
+func (check _Check) overlays(place _Place, overlays []Layer) map[string]_SceneLayer {
+	declared := map[string]_SceneLayer{
+		BuiltinPointer: {name: BuiltinPointer, isPointer: true, visible: false, hasOverlay: true},
+	}
+	seen := map[string]bool{}
+	for index, overlay := range overlays {
+		itemPlace := place.index(index)
+		if overlay.Keep != "" {
+			itemPlace.key("keep").report("an overlay does not use keep")
 		}
-		if screen.Browser != nil {
-			if screen.Browser.Start == "" && !browserCameBefore {
-				place.key("browser").report("start is missing, and no browser screen came before")
+		if overlay.Browser != nil {
+			itemPlace.key("browser").report("an overlay is a template, not a browser")
+		}
+		if overlay.In != nil {
+			itemPlace.key("in").report("in is for a browser layer")
+		}
+		if overlay.Ready != nil {
+			itemPlace.key("ready").report("ready is for a browser layer")
+		}
+		itemPlace.requireText("name", overlay.Name)
+		if overlay.Name != "" {
+			if seen[overlay.Name] {
+				itemPlace.key("name").report("duplicate overlay %q", overlay.Name)
 			}
-			check.browser(place.key("browser"), screen.Browser)
-			browserCameBefore = true
+			seen[overlay.Name] = true
+		}
+		itemPlace.requireText("template", overlay.Template)
+		if template, ok := check.templateNamed(itemPlace.key("template"), overlay.Template); ok {
+			check.givenArguments(itemPlace.key("args"), template, overlay.Arguments)
+			if overlay.Visible() {
+				check.requiredArguments(itemPlace.key("args"), template, overlay.Arguments)
+			}
+			if overlay.State != "" && !slices.Contains(template.States, overlay.State) {
+				itemPlace.key("state").report("the template declares no state %q", overlay.State)
+			}
+		}
+		if overlay.Place != nil {
+			check.place(itemPlace.key("place"), *overlay.Place, nil)
+		}
+		if overlay.Name != "" {
+			declared[overlay.Name] = _SceneLayer{
+				name:       overlay.Name,
+				template:   overlay.Template,
+				isPointer:  overlay.Name == BuiltinPointer,
+				visible:    overlay.Visible(),
+				arguments:  maps.Clone(overlay.Arguments),
+				hasOverlay: true,
+			}
 		}
 	}
+	return declared
+}
+
+func (check _Check) audioMap(place _Place, tracks map[string]AudioSetting, allowSceneOptions bool) {
+	for _, name := range slices.Sorted(maps.Keys(tracks)) {
+		setting := tracks[name]
+		trackPlace := place.key(name)
+		if setting.Muted {
+			if !allowSceneOptions {
+				trackPlace.report("film audio cannot be false")
+			}
+			continue
+		}
+		if setting.Track == nil {
+			trackPlace.report("track is empty")
+			continue
+		}
+		track := *setting.Track
+		check.sound(trackPlace.key("sound"), track.Sound)
+		if loudness := track.Loudness(); loudness <= 0 || loudness > 1 {
+			trackPlace.key("volume").report("is not above 0 and at most 1")
+		}
+		if track.End != "" {
+			if !allowSceneOptions {
+				trackPlace.key("end").report("end is only for scene audio")
+			} else if track.End != EndExit {
+				trackPlace.key("end").report("%q is not exit", track.End)
+			} else if sound, ok := check.script.Sounds[track.Sound]; ok && track.Loops(sound) {
+				trackPlace.key("end").report("an exit cue cannot loop")
+			}
+		}
+	}
+}
+
+func (check _Check) identifier(place _Place, name string, seenMarks map[string]string) {
+	if !identifierPattern.MatchString(name) {
+		place.report("%q must start with a letter and use only letters, digits, - and _", name)
+		return
+	}
+	if IsReservedIdentifier(name) {
+		place.report("%q is a reserved name", name)
+		return
+	}
+	if previous, exists := seenMarks[name]; exists {
+		place.report("duplicate identifier %q (already used at %s)", name, previous)
+		return
+	}
+	seenMarks[name] = place.path
+}
+
+func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_SceneLayer, previousLayers map[string]_SceneLayer, seenMarks map[string]string) map[string]_SceneLayer {
+	if scene.Id != "" {
+		check.identifier(place.key("id"), scene.Id, seenMarks)
+	}
+	if scene.Transition != nil {
+		check.transition(place.key("transition"), *scene.Transition)
+	}
+	check.audioMap(place.key("audio"), scene.Audio, true)
+
+	sceneLayers := map[string]_SceneLayer{}
+	hiddenArgs := map[string]map[string]any{}
+	seenInScene := map[string]bool{}
+	browserCount := 0
+
+	for index, layer := range scene.Layers {
+		layerPlace := place.key("layers").index(index)
+		resolved, ok := check.layerDeclaration(layerPlace, layer, previousLayers, seenInScene)
+		if !ok {
+			continue
+		}
+		if resolved.isBrowser {
+			browserCount++
+		}
+		sceneLayers[resolved.name] = resolved
+		if !resolved.isBrowser && !resolved.visible {
+			hiddenArgs[resolved.name] = maps.Clone(resolved.arguments)
+		}
+	}
+	if browserCount > 1 {
+		place.key("layers").report("a scene declares at most one browser layer")
+	}
+
+	allLayers := maps.Clone(overlays)
+	for name, overlay := range overlays {
+		if !overlay.visible && overlay.template != "" {
+			hiddenArgs[name] = maps.Clone(overlay.arguments)
+		}
+	}
+	maps.Copy(allLayers, sceneLayers)
+
+	for index, layer := range scene.Layers {
+		layerPlace := place.key("layers").index(index)
+		if layer.In != nil && *layer.In != "" {
+			targetLayer, _, ok := SplitTarget(*layer.In)
+			if !ok {
+				layerPlace.key("in").report("%q is not \"<layer> <selector>\"", *layer.In)
+			} else if target, exists := sceneLayers[targetLayer]; !exists || target.isBrowser {
+				layerPlace.key("in").report("no template layer named %q in this scene", targetLayer)
+			}
+		}
+		if layer.Place != nil {
+			check.place(layerPlace.key("place"), *layer.Place, allLayers)
+		}
+	}
+
+	sceneState := &_SceneCheck{
+		hasBrowser: browserCount > 0,
+		layers:     allLayers,
+		hiddenArgs: hiddenArgs,
+		revealed:   map[string]bool{},
+		seenMarks:  seenMarks,
+	}
+
+	for index := range scene.Steps {
+		check.step(place.key("steps").index(index), sceneState, &scene.Steps[index], false)
+	}
+	return sceneLayers
+}
+
+func (check _Check) layerDeclaration(place _Place, layer Layer, previousLayers map[string]_SceneLayer, seenInScene map[string]bool) (_SceneLayer, bool) {
+	if layer.Keep != "" {
+		if layer.Name != "" || layer.Template != "" || layer.Browser != nil {
+			place.report("a kept layer does not declare name, template or browser")
+		}
+		if seenInScene[layer.Keep] {
+			place.key("keep").report("duplicate layer %q in this scene", layer.Keep)
+		}
+		seenInScene[layer.Keep] = true
+		prior, exists := previousLayers[layer.Keep]
+		if !exists {
+			place.key("keep").report("no layer named %q in the previous scene", layer.Keep)
+			return _SceneLayer{}, false
+		}
+		resolved := prior
+		if prior.isBrowser {
+			if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil {
+				place.report("a kept browser layer does not carry args, state, show or place")
+			}
+			return resolved, true
+		}
+		if layer.In != nil || layer.Ready != nil {
+			place.report("a kept template layer does not carry in or ready")
+		}
+		if layer.Show != nil {
+			resolved.visible = *layer.Show
+		}
+		if template, ok := check.script.Templates[prior.template]; ok {
+			check.givenArguments(place.key("args"), template, layer.Arguments)
+			merged := maps.Clone(prior.arguments)
+			if merged == nil {
+				merged = map[string]any{}
+			}
+			maps.Copy(merged, layer.Arguments)
+			resolved.arguments = merged
+			if resolved.visible && !prior.visible {
+				check.requiredArguments(place.key("args"), template, merged)
+			}
+			if layer.State != "" && !slices.Contains(template.States, layer.State) {
+				place.key("state").report("the template declares no state %q", layer.State)
+			}
+		}
+		return resolved, true
+	}
+
+	place.requireText("name", layer.Name)
+	if layer.Name != "" {
+		if seenInScene[layer.Name] {
+			place.key("name").report("duplicate layer %q in this scene", layer.Name)
+		}
+		seenInScene[layer.Name] = true
+	}
+	place.requireExactlyOne(map[string]bool{
+		"template": layer.Template != "",
+		"browser":  layer.Browser != nil,
+	})
+	if layer.Browser != nil {
+		place.key("browser").requireText("url", layer.Browser.Url)
+		if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil || layer.Ready != nil {
+			place.report("a new browser layer puts ready inside browser and carries no args, state, show or place")
+		}
+		return _SceneLayer{name: layer.Name, isBrowser: true, visible: true}, layer.Name != ""
+	}
+	if layer.In != nil || layer.Ready != nil {
+		place.report("a template layer does not carry in or ready")
+	}
+	if layer.Template != "" {
+		if template, ok := check.templateNamed(place.key("template"), layer.Template); ok {
+			check.givenArguments(place.key("args"), template, layer.Arguments)
+			if layer.Visible() {
+				check.requiredArguments(place.key("args"), template, layer.Arguments)
+			}
+			if layer.State != "" && !slices.Contains(template.States, layer.State) {
+				place.key("state").report("the template declares no state %q", layer.State)
+			}
+		}
+	}
+	return _SceneLayer{
+		name:      layer.Name,
+		template:  layer.Template,
+		isPointer: layer.Name == BuiltinPointer,
+		visible:   layer.Visible(),
+		arguments: maps.Clone(layer.Arguments),
+	}, layer.Name != ""
+}
+
+func (check _Check) transition(place _Place, transition Transition) {
+	place.requireExactlyOne(map[string]bool{
+		"kind":     transition.Kind != "",
+		"template": transition.Template != "",
+	})
+	if transition.Kind != "" {
+		if !slices.Contains([]TransitionKind{TransitionCut, TransitionDissolve, TransitionWipe, TransitionSlide}, transition.Kind) {
+			place.key("kind").report("%q is not cut, dissolve, wipe or slide", transition.Kind)
+		}
+		if transition.Kind != TransitionCut && transition.Duration <= 0 {
+			place.key("duration").report("duration is missing")
+		}
+		if transition.Direction != "" {
+			if transition.Kind != TransitionWipe && transition.Kind != TransitionSlide {
+				place.key("direction").report("direction is only for wipe or slide")
+			} else if !slices.Contains([]Direction{DirectionLeft, DirectionRight, DirectionUp, DirectionDown}, transition.Direction) {
+				place.key("direction").report("%q is not left, right, up or down", transition.Direction)
+			}
+		}
+		if len(transition.Arguments) > 0 {
+			place.key("args").report("args are only for a template transition")
+		}
+	}
+	if transition.Template != "" {
+		if transition.Duration <= 0 {
+			place.key("duration").report("duration is missing")
+		}
+		if transition.Direction != "" {
+			place.key("direction").report("direction is only for wipe or slide")
+		}
+		if template, ok := check.templateNamed(place.key("template"), transition.Template); ok {
+			check.givenArguments(place.key("args"), template, transition.Arguments)
+			check.requiredArguments(place.key("args"), template, transition.Arguments)
+		}
+	}
+}
+
+func (check _Check) place(place _Place, placement Place, layers map[string]_SceneLayer) {
+	check.size(place.key("size"), placement.Size)
+	hasCorner := placement.Of != "" || placement.X != nil || placement.Y != nil
+	place.requireExactlyOne(map[string]bool{
+		"popover": placement.Popover != nil,
+		"of":      hasCorner,
+	})
+	if placement.Popover != nil {
+		popoverPlace := place.key("popover")
+		targetLayer, _, ok := SplitTarget(placement.Popover.Of)
+		if !ok {
+			popoverPlace.key("of").report("%q is not \"<layer> <selector>\"", placement.Popover.Of)
+		} else if layers != nil {
+			if _, exists := layers[targetLayer]; !exists {
+				popoverPlace.key("of").report("no layer named %q in this scene", targetLayer)
+			}
+		}
+		if !slices.Contains([]Side{Above, Below, Left, Right}, placement.Popover.Side) {
+			popoverPlace.key("side").report("%q is not above, below, left or right", placement.Popover.Side)
+		}
+	}
+	if hasCorner && !slices.Contains([]Corner{TopLeft, TopRight, BottomLeft, BottomRight, Center}, placement.Of) {
+		place.key("of").report("%q is not top left, top right, bottom left, bottom right or center", placement.Of)
+	}
+}
+
+type _BranchUsage struct {
+	speaks  bool
+	browser bool
+	layers  map[string]bool
+	says    []*SayStep
+}
+
+func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, insideParallel bool) _BranchUsage {
+	declared := map[string]bool{
+		"anchor":   step.Anchor != nil,
+		"layer":    step.Layer != nil,
+		"play":     step.Play != nil,
+		"say":      step.Say != nil,
+		"wait":     step.Wait != nil,
+		"click":    step.Click != nil,
+		"type":     step.Type != nil,
+		"key":      step.Key != nil,
+		"scroll":   step.Scroll != nil,
+		"open":     step.Open != nil,
+		"parallel": step.Parallel != nil,
+	}
+	place.requireExactlyOne(declared)
+	var usage _BranchUsage
+
+	switch {
+	case step.Anchor != nil:
+		if insideParallel {
+			place.key("anchor").report("an anchor cannot be inside parallel")
+		} else {
+			check.identifier(place.key("anchor"), *step.Anchor, scene.seenMarks)
+		}
+
+	case step.Layer != nil:
+		usage.layers = map[string]bool{}
+		check.layerUpdate(place.key("layer"), scene, step)
+		if step.Layer.Name != "" {
+			usage.layers[step.Layer.Name] = true
+		}
+
+	case step.Play != nil:
+		playPlace := place.key("play")
+		check.sound(playPlace.key("sound"), step.Play.Sound)
+		if loudness := step.Play.Loudness(); loudness <= 0 || loudness > 1 {
+			playPlace.key("volume").report("is not above 0 and at most 1")
+		}
+
+	case step.Say != nil:
+		usage.speaks = true
+		usage.says = append(usage.says, step.Say)
+		sayPlace := place.key("say")
+		sayPlace.requireText("text", step.Say.Text)
+		check.voice(sayPlace, step.Say.Text, step.Say.Voice)
+		check.soundMarks(sayPlace, step.Say.Text)
+
+	case step.Wait != nil:
+		wait, err := check.script.resolveWait(check.ctx, step.Wait)
+		if err != nil {
+			place.key("wait").report("%v", err)
+			return usage
+		}
+		if wait.Duration == 0 && wait.Ready == nil {
+			place.key("wait").report("wait needs a duration or ready")
+		}
+		if wait.Ready != nil {
+			usage.browser = true
+			if !scene.hasBrowser {
+				place.key("wait").report("ready needs a browser layer in this scene")
+			}
+		}
+		step.resolvedWait = &wait
+		step.act = wait
+
+	case step.Click != nil:
+		usage.browser = true
+		if !scene.hasBrowser {
+			place.key("click").report("click needs a browser layer in this scene")
+		}
+		place.requireText("click", *step.Click)
+		step.act = ClickOn{Selector: *step.Click}
+
+	case step.Type != nil:
+		usage.browser = true
+		if !scene.hasBrowser {
+			place.key("type").report("type needs a browser layer in this scene")
+		}
+		typePlace := place.key("type")
+		typePlace.requireText("text", step.Type.Text)
+		if step.Type.Sound != nil {
+			check.sound(typePlace.key("sound"), step.Type.Sound.Sound)
+			if step.Type.Sound.Waits {
+				typePlace.key("sound").report("type does not wait for its sound")
+			}
+		}
+		if step.Type.Aloud && !insideParallel {
+			typePlace.key("aloud").report("type aloud must run inside parallel alongside a say")
+		}
+		step.act = TypeByHand(step.Type.Text)
+
+	case step.Key != nil:
+		usage.browser = true
+		if !scene.hasBrowser {
+			place.key("key").report("key needs a browser layer in this scene")
+		}
+		place.requireText("key", *step.Key)
+		step.act = PressKey{Key: *step.Key}
+
+	case step.Scroll != nil:
+		usage.browser = true
+		if !scene.hasBrowser {
+			place.key("scroll").report("scroll needs a browser layer in this scene")
+		}
+		place.requireText("scroll", *step.Scroll)
+		step.act = ScrollTo{Selector: *step.Scroll}
+
+	case step.Open != nil:
+		usage.browser = true
+		if !scene.hasBrowser {
+			place.key("open").report("open needs a browser layer in this scene")
+		}
+		openStep, err := check.script.resolveOpen(check.ctx, step.Open)
+		if err != nil {
+			place.key("open").report("%v", err)
+			return usage
+		}
+		place.key("open").requireText("url", openStep.Url)
+		step.resolvedOpen = &openStep
+		step.act = OpenPage{Url: openStep.Url, Ready: openStep.Ready}
+
+	case step.Parallel != nil:
+		usage = check.parallel(place.key("parallel"), scene, step.Parallel)
+	}
+	return usage
+}
+
+func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
+	update := *step.Layer
+	place.requireText("name", update.Name)
+	if update.Name == "" {
+		return
+	}
+	target, exists := scene.layers[update.Name]
+	if !exists {
+		place.key("name").report("no layer named %q", update.Name)
+		return
+	}
+	if target.isBrowser {
+		place.key("name").report("layer step cannot update browser layer %q", update.Name)
+		return
+	}
+	if update.At != "" {
+		atLayer, _, ok := SplitTarget(update.At)
+		if !ok {
+			place.key("at").report("%q is not \"<layer> <selector>\"", update.At)
+		} else if _, ok := scene.layers[atLayer]; !ok {
+			place.key("at").report("no layer named %q in this scene", atLayer)
+		}
+	}
+	if target.template != "" {
+		if template, ok := check.script.Templates[target.template]; ok {
+			check.givenArguments(place.key("args"), template, update.Arguments)
+			if update.State != "" && !slices.Contains(template.States, update.State) {
+				place.key("state").report("the template declares no state %q", update.State)
+			}
+			if !target.visible && !scene.revealed[update.Name] {
+				merged := maps.Clone(scene.hiddenArgs[update.Name])
+				if merged == nil {
+					merged = map[string]any{}
+				}
+				maps.Copy(merged, update.Arguments)
+				scene.hiddenArgs[update.Name] = merged
+				if update.Show != nil && *update.Show {
+					check.requiredArguments(place.key("args"), template, merged)
+					scene.revealed[update.Name] = true
+				}
+			}
+		}
+	}
+	step.act = UpdateLayerAct{Update: update}
+}
+
+func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch) _BranchUsage {
+	if len(branches) == 0 {
+		place.report("parallel needs at least one branch")
+		return _BranchUsage{}
+	}
+	combined := _BranchUsage{layers: map[string]bool{}}
+	branchUsages := make([]_BranchUsage, len(branches))
+	speakingBranches := 0
+	browserBranches := 0
+	layerOwners := map[string]int{}
+
+	for index := range branches {
+		branch := &branches[index]
+		branchPlace := place.index(index)
+		hasSingleVerb := branch.Step.hasAnyVerb()
+		switch {
+		case len(branch.Steps) > 0 && hasSingleVerb:
+			branchPlace.report("a parallel branch declares either steps or a single step, not both")
+			continue
+		case len(branch.Steps) == 0 && !hasSingleVerb:
+			branchPlace.report("branch has no steps")
+			continue
+		case len(branch.Steps) == 0:
+			branch.Steps = []Step{branch.Step}
+			branch.Step = Step{}
+		}
+		branchUsage := _BranchUsage{layers: map[string]bool{}}
+		for stepIndex := range branch.Steps {
+			stepUsage := check.step(branchPlace.index(stepIndex), scene, &branch.Steps[stepIndex], true)
+			branchUsage.speaks = branchUsage.speaks || stepUsage.speaks
+			branchUsage.browser = branchUsage.browser || stepUsage.browser
+			branchUsage.says = append(branchUsage.says, stepUsage.says...)
+			for layerName := range stepUsage.layers {
+				branchUsage.layers[layerName] = true
+			}
+		}
+		branchUsages[index] = branchUsage
+		if branchUsage.speaks {
+			speakingBranches++
+			combined.speaks = true
+			combined.says = append(combined.says, branchUsage.says...)
+		}
+		if branchUsage.browser {
+			browserBranches++
+			combined.browser = true
+		}
+		for layerName := range branchUsage.layers {
+			if prev, exists := layerOwners[layerName]; exists {
+				branchPlace.report("layer %q is also updated by branch %d", layerName, prev)
+			} else {
+				layerOwners[layerName] = index
+			}
+			combined.layers[layerName] = true
+		}
+	}
+
+	if speakingBranches > 1 {
+		place.report("at most one branch in parallel may speak")
+	}
+	if browserBranches > 1 {
+		place.report("at most one branch in parallel may drive the browser")
+	}
+
+	for index, branch := range branches {
+		checkAloudInParallel(place.index(index), branch, combined.says)
+	}
+	return combined
+}
+
+func checkAloudInParallel(branchPlace _Place, branch Branch, siblingSays []*SayStep) {
+	seenDuration := false
+	for index, step := range branch.Steps {
+		if step.Type != nil && step.Type.Aloud {
+			aloudPlace := branchPlace.index(index).key("type").key("aloud")
+			if seenDuration {
+				aloudPlace.report("type aloud must be the first duration-bearing step of its branch")
+			}
+			if len(siblingSays) != 1 {
+				aloudPlace.report("type aloud needs a single sibling say in parallel")
+			} else if said, err := ReadSay(siblingSays[0].Text); err == nil && (len(said.Parts) == 0 || len(LettersSaid(said.Parts[0].Text)) == 0) {
+				aloudPlace.report("the sibling say has no words for the typing to follow")
+			}
+		}
+		if isDurationBearing(step) {
+			seenDuration = true
+		}
+	}
+}
+
+func isDurationBearing(step Step) bool {
+	if step.Anchor != nil {
+		return false
+	}
+	if step.Play != nil {
+		return step.Play.Wait
+	}
+	if step.Layer != nil {
+		return step.Layer.Over > 0
+	}
+	return true
 }
 
 func (check _Check) size(place _Place, size Size) {
@@ -180,7 +789,7 @@ func (check _Check) size(place _Place, size Size) {
 	place.requirePositive("height", size.Height)
 }
 
-func (check _Check) picture(place _Place, moviefilm Moviefilm) {
+func checkPicture(place _Place, moviefilm Moviefilm) {
 	if moviefilm.PixelDensity() <= 0 {
 		place.key("density").report("is not above 0")
 		return
@@ -205,44 +814,10 @@ func writtenPixels(pixels float64) string {
 	return strconv.FormatFloat(math.Round(pixels*100)/100, 'f', -1, 64)
 }
 
-func (check _Check) templateWithSteps(place _Place, used TemplateWithSteps) {
-	template, isDeclared := check.template(place, used.Name)
-	if len(used.Steps) == 0 {
-		place.report("steps are missing")
-	}
-	if isDeclared {
-		check.givenArguments(place.key("args"), template, used.Arguments)
-		check.requiredArguments(place.key("args"), template, used.Arguments)
-	}
-	for index, step := range used.Steps {
-		place := place.key("steps").index(index)
-		if step.Say == "" && step.Linger == 0 {
-			place.report("has no say and no linger")
-		}
-		check.voice(place, step.Say, step.Voice)
-		check.soundMarks(place.key("say"), step.Say)
-		if !isDeclared {
-			continue
-		}
-		check.givenArguments(place.key("args"), template, step.Arguments)
-		if step.State != "" && !slices.Contains(template.States, step.State) {
-			place.key("state").report("the template declares no state %q", step.State)
-		}
-	}
-}
-
-func (check _Check) templateWithoutSteps(place _Place, used TemplateWithoutSteps) {
-	template, isDeclared := check.template(place, used.Name)
-	if isDeclared {
-		check.givenArguments(place.key("args"), template, used.Arguments)
-		check.requiredArguments(place.key("args"), template, used.Arguments)
-	}
-}
-
-func (check _Check) template(place _Place, name string) (Template, bool) {
+func (check _Check) templateNamed(place _Place, name string) (Template, bool) {
 	template, isDeclared := check.script.Templates[name]
 	if !isDeclared {
-		place.key("name").report("no template named %q", name)
+		place.report("no template named %q", name)
 	}
 	return template, isDeclared
 }
@@ -276,149 +851,4 @@ func (check _Check) voice(place _Place, say string, voice string) {
 	case say != "" && !check.hasDefaultVoice():
 		place.report("names no voice and there is no default voice")
 	}
-}
-
-func (check _Check) browser(place _Place, browser *Browser) {
-	if browser.Frame != nil {
-		place := place.key("frame")
-		place.requireText("selector", browser.Frame.Selector)
-		check.templateWithoutSteps(place.key("template"), browser.Frame.Template)
-	}
-	check.background(place.key("background"), browser.Background)
-	if len(browser.Steps) == 0 {
-		place.report("steps are missing")
-	}
-	for index := range browser.Steps {
-		step := &browser.Steps[index]
-		place := place.key("steps").index(index)
-		if step.Inlay != nil {
-			if step.Say != "" || step.Voice != "" || step.Linger != 0 || len(step.Actions) > 0 {
-				place.report("an inlay step carries no say, voice, linger or actions")
-			}
-			check.inlay(place.key("inlay"), *step.Inlay)
-			continue
-		}
-		if step.Say == "" && step.Linger == 0 && len(step.Actions) == 0 {
-			place.report("has no say, no linger and no actions")
-		}
-		check.voice(place, step.Say, step.Voice)
-		check.soundMarks(place.key("say"), step.Say)
-		for index := range step.Actions {
-			action := &step.Actions[index]
-			action.act = check.action(place.key("actions").index(index), *action)
-		}
-		checkTypingAloud(place, *step)
-	}
-}
-
-func checkTypingAloud(place _Place, step BrowserStep) {
-	for index, action := range step.Actions {
-		if action.Emit == nil || !action.Emit.Aloud || action.Emit.Event != typeEvent {
-			continue
-		}
-		place := place.key("actions").index(index).key("emit").key("aloud")
-		if index > 0 {
-			place.report("a typing aloud is the first action of its step")
-		}
-		if said, err := ReadSay(step.Say); err == nil && len(LettersSaid(said.Parts[0].Text)) == 0 {
-			place.report("the step says no words for the typing to follow")
-		}
-	}
-}
-
-func (check _Check) action(place _Place, action Action) Act {
-	check.actionSound(place.key("sound"), action.Sound)
-	kinds := []_ActionKind{
-		{name: "pointer", read: whenWritten(action.Pointer, func(pointer *Pointer) Act { return readPointer(place.key("pointer"), *pointer) })},
-		{name: "emit", read: whenWritten(action.Emit, func(emit *Emit) Act { return readEmit(place.key("emit"), *emit) })},
-		{name: "wait", read: whenWritten(action.Wait, func(wait *jaml.Expression) Act { return check.wait(place.key("wait"), wait) })},
-		{name: "navigate", read: whenWritten(action.Navigate, func(address *string) Act { return readNavigate(place, *address) })},
-	}
-	written := map[string]bool{}
-	var acts []Act
-	for _, kind := range kinds {
-		written[kind.name] = kind.read != nil
-		if kind.read != nil {
-			acts = append(acts, kind.read())
-		}
-	}
-	place.requireExactlyOne(written)
-	if len(acts) != 1 {
-		return nil
-	}
-	return acts[0]
-}
-
-type _ActionKind struct {
-	name string
-	read func() Act
-}
-
-func whenWritten[Written any](written *Written, read func(*Written) Act) func() Act {
-	if written == nil {
-		return nil
-	}
-	return func() Act { return read(written) }
-}
-
-func readPointer(place _Place, pointer Pointer) Act {
-	if !pointer.Visible {
-		return HidePointer{}
-	}
-	place.requireText("selector", pointer.Selector)
-	return PointAt{Selector: pointer.Selector}
-}
-
-func readEmit(place _Place, emit Emit) Act {
-	if emit.Aloud && emit.Event != typeEvent {
-		place.key("aloud").report("only a type is aloud")
-	}
-	switch emit.Event {
-	case clickEvent:
-		place.requireText("selector", emit.Selector)
-		return ClickOn{Selector: emit.Selector}
-	case scrollEvent:
-		place.requireText("selector", emit.Selector)
-		return ScrollTo{Selector: emit.Selector}
-	case typeEvent:
-		place.requireText("text", emit.Text)
-		return TypeByHand(emit.Text)
-	case keyEvent:
-		place.requireText("key", emit.Key)
-		return PressKey{Key: emit.Key}
-	}
-	place.key("event").report("%q is not click, type, key or scroll", emit.Event)
-	return nil
-}
-
-func (check _Check) wait(place _Place, written *jaml.Expression) Act {
-	wait, err := check.script.resolveWait(check.ctx, written)
-	if err != nil {
-		place.report("%v", err)
-		return nil
-	}
-	return wait
-}
-
-func readNavigate(place _Place, address string) Act {
-	place.requireText("navigate", address)
-	return GoTo{Address: address}
-}
-
-func (check _Check) inlay(place _Place, inlay Inlay) {
-	check.size(place.key("size"), inlay.Size)
-	position := inlay.Position
-	place.key("position").requireExactlyOne(map[string]bool{"absolute": position.Absolute != nil, "popover": position.Popover != nil})
-	if position.Popover != nil {
-		if inlay.Selector == "" {
-			place.report("a popover needs a selector")
-		}
-		if !slices.Contains([]Side{Above, Below, Left, Right}, position.Popover.Side) {
-			place.key("position").key("popover").key("side").report("%q is not above, below, left or right", position.Popover.Side)
-		}
-	}
-	if position.Absolute != nil && !slices.Contains([]Corner{TopLeft, TopRight, BottomLeft, BottomRight, Center}, position.Absolute.Of) {
-		place.key("position").key("absolute").key("of").report("%q is not top left, top right, bottom left, bottom right or center", position.Absolute.Of)
-	}
-	check.templateWithSteps(place.key("template"), inlay.Template)
 }

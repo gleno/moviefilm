@@ -2,7 +2,6 @@ package film
 
 import (
 	"fmt"
-	"maps"
 	"time"
 
 	"github.com/gleno/fault"
@@ -12,35 +11,26 @@ import (
 )
 
 type _Line struct {
-	place      string
-	say        speech.Say
-	soundMarks []script.SoundMark
-	linger     time.Duration
-	stepPlay   StepPlay
+	place       string
+	say         speech.Say
+	soundMarks  []script.SoundMark
+	linger      time.Duration
+	instant     bool
+	splitsAfter bool
+	stepPlay    StepPlay
 }
 
 type _LineReader struct {
 	script script.Script
 }
 
-func (lineReader _LineReader) readScreen(screen script.Screen) ([]_Line, error) {
-	if screen.Template != nil {
-		return lineReader.readTemplate("template", screen.Template.TemplateWithSteps)
-	}
-	return lineReader.readBrowser(*screen.Browser)
-}
-
-func (lineReader _LineReader) readTemplate(place string, used script.TemplateWithSteps) ([]_Line, error) {
-	shown := TemplateChange{Arguments: maps.Clone(used.Arguments)}
-	if states := lineReader.script.Templates[used.Name].States; len(states) > 0 {
-		shown.State = states[0]
+func (lineReader _LineReader) readScene(scene script.Scene) ([]_Line, error) {
+	if len(scene.Steps) == 0 {
+		return []_Line{{place: "steps", stepPlay: StepPlay{Instant: true}}}, nil
 	}
 	var lines []_Line
-	for index, step := range used.Steps {
-		shown = shown.changedBy(step)
-		change := shown
-		saidStep := _SaidStep{place: fmt.Sprintf("%s.steps[%d]", place, index), say: step.Say, voice: step.Voice, linger: time.Duration(step.Linger)}
-		stepLines, err := lineReader.linesOf(saidStep, StepPlay{TemplateChange: &change})
+	for index, step := range scene.Steps {
+		stepLines, err := lineReader.readStep(fmt.Sprintf("steps[%d]", index), step)
 		if err != nil {
 			return nil, err
 		}
@@ -49,93 +39,173 @@ func (lineReader _LineReader) readTemplate(place string, used script.TemplateWit
 	return lines, nil
 }
 
-type _SaidStep struct {
-	place  string
-	say    string
-	voice  string
-	linger time.Duration
+func (lineReader _LineReader) readStep(place string, step script.Step) ([]_Line, error) {
+	switch {
+	case step.Anchor != nil:
+		return []_Line{{
+			place:    place,
+			instant:  true,
+			stepPlay: StepPlay{Anchor: *step.Anchor, Instant: true, Step: step},
+		}}, nil
+
+	case step.Layer != nil:
+		isInstant := step.Layer.Over == 0
+		return []_Line{{
+			place:    place,
+			instant:  isInstant,
+			stepPlay: StepPlay{Instant: isInstant, Step: step},
+		}}, nil
+
+	case step.Play != nil:
+		if !step.Play.Wait {
+			return []_Line{{
+				place:    place,
+				instant:  true,
+				stepPlay: StepPlay{Instant: true, Step: step},
+			}}, nil
+		}
+		return []_Line{{
+			place:       place,
+			linger:      time.Duration(lineReader.script.Sounds[step.Play.Sound].Duration),
+			splitsAfter: true,
+			stepPlay:    StepPlay{Step: step},
+		}}, nil
+
+	case step.Say != nil:
+		return lineReader.linesOfSay(place, *step.Say, nil)
+
+	case step.Parallel != nil:
+		return lineReader.readParallel(place, step)
+
+	case step.Wait != nil:
+		var linger time.Duration
+		if resolved := step.ResolvedWait(); resolved != nil {
+			linger = time.Duration(resolved.Duration)
+		}
+		return []_Line{{
+			place:       place,
+			linger:      linger,
+			splitsAfter: true,
+			stepPlay:    StepPlay{Step: step.ReadyOnly()},
+		}}, nil
+
+	default:
+		return []_Line{{
+			place:       place,
+			splitsAfter: true,
+			stepPlay:    StepPlay{Step: step},
+		}}, nil
+	}
 }
 
-func (lineReader _LineReader) linesOf(saidStep _SaidStep, stepPlay StepPlay) ([]_Line, error) {
-	said, err := script.ReadSay(saidStep.say)
-	if err != nil {
-		return nil, fault.Wrapf(err, "%s.say", saidStep.place)
+func (lineReader _LineReader) readParallel(place string, step script.Step) ([]_Line, error) {
+	var speakingBranch *script.Branch
+	var otherBranches []script.Branch
+	for _, branch := range step.Parallel {
+		if branchSpeaks(branch) {
+			copyBranch := branch
+			speakingBranch = &copyBranch
+		} else {
+			otherBranches = append(otherBranches, branch)
+		}
 	}
-	stepPlay.Caption = speech.Caption(said.Text())
+	if speakingBranch == nil {
+		return []_Line{{
+			place:       place,
+			splitsAfter: true,
+			stepPlay:    StepPlay{Step: step, Branches: otherBranches},
+		}}, nil
+	}
+	sayStep, leadSteps, tailSteps := splitSpeakingBranch(*speakingBranch)
+	var lines []_Line
+	for index, lead := range leadSteps {
+		leadLines, err := lineReader.readStep(fmt.Sprintf("%s.lead[%d]", place, index), lead)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, leadLines...)
+	}
+	sayLines, err := lineReader.linesOfSay(place, sayStep, otherBranches)
+	if err != nil {
+		return nil, err
+	}
+	if !allBranchesKnown(otherBranches) {
+		last := &sayLines[len(sayLines)-1]
+		last.say.SplitsAfter = true
+		last.splitsAfter = true
+	}
+	lines = append(lines, sayLines...)
+	for index, tail := range tailSteps {
+		tailLines, err := lineReader.readStep(fmt.Sprintf("%s.tail[%d]", place, index), tail)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, tailLines...)
+	}
+	return lines, nil
+}
+
+func branchSpeaks(branch script.Branch) bool {
+	for _, step := range branch.Steps {
+		if step.Say != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func splitSpeakingBranch(branch script.Branch) (script.SayStep, []script.Step, []script.Step) {
+	for index, step := range branch.Steps {
+		if step.Say != nil {
+			return *step.Say, branch.Steps[:index], branch.Steps[index+1:]
+		}
+	}
+	return script.SayStep{}, branch.Steps, nil
+}
+
+func allBranchesKnown(branches []script.Branch) bool {
+	for _, branch := range branches {
+		for _, step := range branch.Steps {
+			if step.Act() != nil {
+				if _, isKnown := step.Act().Length(); !isKnown {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (lineReader _LineReader) linesOfSay(place string, sayStep script.SayStep, branches []script.Branch) ([]_Line, error) {
+	said, err := script.ReadSay(sayStep.Text)
+	if err != nil {
+		return nil, fault.Wrapf(err, "%s.say", place)
+	}
+	caption := speech.Caption(said.Text())
 	var lines []_Line
 	for index, part := range said.Parts {
+		stepPlay := StepPlay{
+			Speaks:    true,
+			Caption:   caption,
+			Continues: index > 0,
+		}
+		if index == 0 {
+			stepPlay.Branches = branches
+		}
 		line := _Line{
-			place:      saidStep.place,
-			say:        speech.Say{Text: part.Text, Voice: lineReader.voiceOf(saidStep.voice)},
+			place:      place,
+			say:        speech.Say{Text: part.Text, Voice: lineReader.voiceOf(sayStep.Voice)},
 			soundMarks: part.SoundMarks,
 			stepPlay:   stepPlay,
 		}
 		if waited, waits := part.WaitedSound(); waits {
 			line.say.SplitsAfter = true
+			line.splitsAfter = true
 			line.linger = time.Duration(lineReader.script.Sounds[waited.Sound].Duration)
-		}
-		if index > 0 {
-			line.stepPlay.Continues = true
-			line.stepPlay.Actions = nil
 		}
 		lines = append(lines, line)
 	}
-	last := &lines[len(lines)-1]
-	last.linger += saidStep.linger
-	last.say.SplitsAfter = last.say.SplitsAfter || saidStep.linger > 0
 	return lines, nil
-}
-
-func (shown TemplateChange) changedBy(step script.TemplateStep) TemplateChange {
-	changed := TemplateChange{Arguments: maps.Clone(shown.Arguments), State: shown.State}
-	if changed.Arguments == nil {
-		changed.Arguments = map[string]any{}
-	}
-	maps.Copy(changed.Arguments, step.Arguments)
-	if step.State != "" {
-		changed.State = step.State
-	}
-	return changed
-}
-
-func (lineReader _LineReader) readBrowser(browser script.Browser) ([]_Line, error) {
-	var lines []_Line
-	for index, step := range browser.Steps {
-		stepLines, err := lineReader.readBrowserStep(index, step)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, stepLines...)
-	}
-	return lines, nil
-}
-
-func (lineReader _LineReader) readBrowserStep(index int, step script.BrowserStep) ([]_Line, error) {
-	place := fmt.Sprintf("browser.steps[%d]", index)
-	if step.Inlay != nil {
-		return lineReader.readInlay(index, *step.Inlay)
-	}
-	saidStep := _SaidStep{place: place, say: step.Say, voice: step.Voice, linger: time.Duration(step.Linger)}
-	lines, err := lineReader.linesOf(saidStep, StepPlay{Actions: step.Actions})
-	if err != nil {
-		return nil, err
-	}
-	last := &lines[len(lines)-1]
-	for _, action := range step.Actions {
-		_, isKnown := action.Act().Length()
-		last.say.SplitsAfter = last.say.SplitsAfter || !isKnown
-	}
-	return lines, nil
-}
-
-func (lineReader _LineReader) readInlay(step int, inlay script.Inlay) ([]_Line, error) {
-	lines, err := lineReader.readTemplate(fmt.Sprintf("browser.steps[%d].inlay.template", step), inlay.Template)
-	for index := range lines {
-		stepPlay := &lines[index].stepPlay
-		stepPlay.InlayPlay = &InlayPlay{Step: step, Inlay: inlay, TemplateChange: *stepPlay.TemplateChange}
-		stepPlay.TemplateChange = nil
-	}
-	return lines, err
 }
 
 func (lineReader _LineReader) voiceOf(named string) string {

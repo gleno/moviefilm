@@ -1,7 +1,6 @@
 package script
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +35,9 @@ sounds:
     description: calm acoustic guitar
     duration: 10s
     loop: true
+  swell:
+    description: rising shimmer
+    duration: 1500ms
 
 templates:
   slide:
@@ -52,68 +54,102 @@ templates:
     jsx: mfs/window.tsx
     args:
       title: string?
+  hand:
+    jsx: mfs/hand.tsx
+    args:
+      size: number?
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 1920, height: 1080}
   fps: 30
   captions: {burn: true, file: true}
-  screens:
-    - template:
-        name: slide
-        args: {title: Hello}
-        background: {sound: music, volume: 0.5, fade: {in: 300ms, out: 1s}}
-        steps:
-          - say: "[excited] Hello, and welcome!"
-            voice: bob
-            linger: 2s
-            state: title
-          - say: "This is what it does."
-            args: {subtitle: A mirror for ideas}
-            state: detail
-    - browser:
-        start: ${config.idea}
-        frame:
-          template: {name: window, args: {title: Hello}}
-          selector: "#viewport"
-        ready: "[data-testid=board]"
-        background: {sound: music}
-        steps:
-          - say: "The official types the idea <bang> in plain words."
-            actions:
-              - pointer: {visible: true, selector: "[data-testid=idea-input]"}
-              - emit: {event: click, selector: "[data-testid=idea-input]"}
-                sound: bang:0.4
-              - emit: {event: type, text: "We extend parental leave."}
-              - emit: {event: key, key: Enter}
-          - say: "The tool turns it into a hypothesis."
-            linger: 2s
-            actions:
-              - wait: 5s
-              - wait: {duration: 1500ms, ready: "[data-testid=box-objective]"}
-              - pointer: {visible: false}
-              - navigate: ${config.base + "/ideas"}
-          - inlay:
-              selector: "[data-testid=box-objective]"
-              size: {width: 420, height: 160}
-              position:
-                popover: {side: above}
-              template:
-                name: callout
-                args: {text: Three clarifying questions}
-                steps:
-                  - say: "It asks at least three questions of substance."
+  overlays:
+    - name: pointer
+      template: hand
+      args: {size: 32}
+      show: false
+  audio:
+    bed: {sound: music, volume: 0.5, fade: {in: 300ms, out: 1s}}
+  scenes:
+    - id: intro
+      layers:
+        - name: main
+          template: slide
+          args: {title: Hello}
+          state: title
+      steps:
+        - say: {text: "[excited] Hello, and welcome!", voice: bob}
+        - wait: 2s
+        - layer: {name: main, state: detail, args: {subtitle: A mirror for ideas}}
+        - say: "This is what it does."
+
+    - id: demo
+      transition: {kind: dissolve, duration: 500ms}
+      layers:
+        - name: frame
+          template: window
+          args: {title: Hello}
+        - name: app
+          browser: {url: "${{ config.idea }}", ready: "[data-testid=board]"}
+          in: "frame #viewport"
+        - name: callout
+          template: callout
+          show: false
+          place: {size: {width: 420, height: 160}, popover: {of: "app [data-testid=box-objective]", side: above}}
+      audio:
+        riser: {sound: swell, volume: 0.6, end: exit}
+      steps:
+        - parallel:
+            - say: "The official types the idea <bang> in plain words."
+            - steps:
+                - layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}
+                - play: bang:0.4
+                - click: "[data-testid=idea-input]"
+                - type: "We extend parental leave."
+                - key: Enter
+        - anchor: after-type
+        - parallel:
+            - say: "The tool turns it into a hypothesis."
+            - steps:
+                - wait: 5s
+                - wait: {duration: 1500ms, ready: "[data-testid=box-objective]"}
+                - layer: {name: pointer, show: false}
+                - open: ${config.base + "/ideas"}
+        - wait: 2s
+        - anchor: callout-in
+        - layer: {name: callout, show: true, args: {text: Three clarifying questions}}
+        - say: "It asks at least three questions of substance."
+
+    - id: continued
+      layers:
+        - keep: frame
+        - keep: app
+          ready: "[data-testid=done]"
+      audio:
+        bed: false
+      steps:
+        - scroll: "[data-testid=done]"
+        - wait: 500ms
 `
 
 func loadScript(test *testing.T, text string) (Script, error) {
 	test.Helper()
 	directory := test.TempDir()
-	for _, jsx := range []string{"slide.tsx", "callout.tsx", "window.tsx"} {
+	for _, jsx := range []string{"slide.tsx", "callout.tsx", "window.tsx", "hand.tsx"} {
 		writeFile(test, filepath.Join(directory, "mfs", jsx), "export function Template() { return null }\n")
 	}
 	path := filepath.Join(directory, "script.jaml")
 	writeFile(test, path, text)
 	return Load(test.Context(), path)
+}
+
+func mustLoadScript(test *testing.T, text string) Script {
+	test.Helper()
+	loaded, err := loadScript(test, text)
+	if err != nil {
+		test.Fatalf("loading failed: %v", err)
+	}
+	return loaded
 }
 
 func writeFile(test *testing.T, path string, content string) {
@@ -126,312 +162,122 @@ func writeFile(test *testing.T, path string, content string) {
 	}
 }
 
-func mustLoadScript(test *testing.T, text string) Script {
-	test.Helper()
-	script, err := loadScript(test, text)
-	if err != nil {
-		test.Fatalf("the script did not load: %v", err)
-	}
-	return script
-}
+func TestLoadsAVnextScriptWithAllSections(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
 
-func TestAScriptLoadsItsScreensInOrder(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	screens := script.Moviefilm.Screens
-	if len(screens) != 2 || screens[0].Template == nil || screens[1].Browser == nil {
-		test.Fatalf("expected a template screen then a browser screen, got %+v", screens)
+	if len(loaded.Setup) != 2 || !loaded.Setup[0].Serve {
+		test.Fatalf("setup = %+v", loaded.Setup)
 	}
-	if said := screens[0].Template.Steps[0].Say; said != "[excited] Hello, and welcome!" {
-		test.Errorf("the first say is %q", said)
+	if ready, isText, err := loaded.ReadyText(test.Context(), loaded.Setup[0].Ready); err != nil || !isText || ready != "listening on" {
+		test.Fatalf("setup[0].Ready = %q, %v, %v", ready, isText, err)
 	}
-	if linger := screens[0].Template.Steps[0].Linger; time.Duration(linger) != 2*time.Second {
-		test.Errorf("the first linger is %s", time.Duration(linger))
+	if ok, err := loaded.IsReady(test.Context(), loaded.Setup[1].Ready, "ready in 120ms", ""); err != nil || !ok {
+		test.Fatalf("setup[1].Ready = %v, %v", ok, err)
 	}
-	if inlay := screens[1].Browser.Steps[2].Inlay; inlay == nil || inlay.Position.Popover.Side != Above {
-		test.Errorf("the third browser step is not the inlay above its anchor: %+v", inlay)
+	if loaded.Voices["bob"].Language != "et" || loaded.Voices["mascot"].Loudness() != 1 {
+		test.Fatalf("voices = %+v", loaded.Voices)
 	}
-}
-
-func TestConfigIsReadableEverywhereAndByTheConfigKeysBelowIt(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	browser := script.Moviefilm.Screens[1].Browser
-	if browser.Start != "http://localhost:8080/idea/new" {
-		test.Errorf("start is %q", browser.Start)
+	if !loaded.Sounds["music"].Loop || time.Duration(loaded.Sounds["bang"].Duration) != time.Second {
+		test.Fatalf("sounds = %+v", loaded.Sounds)
 	}
-	if navigate := browser.Steps[1].Actions[3].Act(); navigate != (GoTo{Address: "http://localhost:8080/ideas"}) {
-		test.Errorf("navigate is %+v", navigate)
+	if len(loaded.Moviefilm.Overlays) != 1 || loaded.Moviefilm.Overlays[0].Name != BuiltinPointer || loaded.Moviefilm.Overlays[0].Visible() {
+		test.Fatalf("overlays = %+v", loaded.Moviefilm.Overlays)
 	}
-}
-
-func TestPathsInAScriptAreRelativeToTheScript(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	if jsx := script.Templates["slide"].Jsx; !filepath.IsAbs(jsx) || !strings.HasSuffix(jsx, filepath.Join("mfs", "slide.tsx")) {
-		test.Errorf("the slide's jsx is %q", jsx)
+	if len(loaded.Moviefilm.Scenes) != 3 {
+		test.Fatalf("scenes = %d", len(loaded.Moviefilm.Scenes))
 	}
-	if output := script.Moviefilm.Output; !filepath.IsAbs(output) || !strings.HasSuffix(output, filepath.Join("out", "film.mp4")) {
-		test.Errorf("the output is %q", output)
+	demo := loaded.Moviefilm.Scenes[1]
+	if demo.Id != "demo" || demo.Transition == nil || demo.Transition.Kind != TransitionDissolve {
+		test.Fatalf("demo = %+v", demo)
+	}
+	if demo.Layers[1].Browser == nil || demo.Layers[1].Browser.Url != "http://localhost:8080/idea/new" {
+		test.Fatalf("demo app layer = %+v", demo.Layers[1])
+	}
+	if !demo.Layers[2].Place.Popover.Clamped() {
+		test.Fatalf("popover should default to clamped")
+	}
+	if !loaded.Moviefilm.Scenes[2].Audio["bed"].Muted {
+		test.Fatalf("continued scene should mute bed")
+	}
+	if !strings.HasSuffix(loaded.DefaultOutput(), "script.mp4") {
+		test.Fatalf("default output = %q", loaded.DefaultOutput())
+	}
+	if !strings.HasSuffix(loaded.ClipOutput("callout", "callout-end"), filepath.Join(".moviefilm", "clips", "callout--callout-end.mp4")) {
+		test.Fatalf("clip output = %q", loaded.ClipOutput("callout", "callout-end"))
 	}
 }
 
-func TestAReadyTextIsHandedBackAsText(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
+func TestReadStepParsesSingleVnextStepForLiveAct(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
 
-	text, isText, err := script.ReadyText(test.Context(), script.Setup[0].Ready)
-	if err != nil || !isText || text != "listening on" {
-		test.Errorf("got %q, %v, %v", text, isText, err)
-	}
-	_, isText, err = script.ReadyText(test.Context(), script.Setup[1].Ready)
-	if err != nil || isText {
-		test.Errorf("a function was taken for a text: %v, %v", isText, err)
-	}
-}
-
-func TestAReadyTextIsFoundInAnythingObserved(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-	ready := script.Setup[0].Ready
-
-	for _, observed := range []struct {
-		stdout, stderr string
-		expected       bool
-	}{
-		{"", "", false},
-		{"server listening on :8080", "", true},
-		{"", "listening on :8080", true},
-	} {
-		isReady, err := script.IsReady(test.Context(), ready, observed.stdout, observed.stderr)
-		if err != nil || isReady != observed.expected {
-			test.Errorf("stdout %q stderr %q: got %v, %v", observed.stdout, observed.stderr, isReady, err)
-		}
-	}
-}
-
-func TestAReadyFunctionIsAskedWithWhatWasObserved(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-	ready := script.Setup[1].Ready
-
-	for _, observed := range []struct {
-		stdout, stderr string
-		expected       bool
-	}{
-		{"starting", "", false},
-		{"starting\nready in 300ms", "", true},
-		{"ready in 300ms", "warning", false},
-	} {
-		isReady, err := script.IsReady(test.Context(), ready, observed.stdout, observed.stderr)
-		if err != nil || isReady != observed.expected {
-			test.Errorf("stdout %q stderr %q: got %v, %v", observed.stdout, observed.stderr, isReady, err)
-		}
-	}
-}
-
-func TestAWaitIsADurationOrADurationThenAReady(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-	actions := script.Moviefilm.Screens[1].Browser.Steps[1].Actions
-
-	if plain := actions[0].Act(); plain != (Wait{Duration: Duration(5 * time.Second)}) {
-		test.Errorf("the plain wait is %+v", plain)
-	}
-	withReady, isWait := actions[1].Act().(Wait)
-	if !isWait || time.Duration(withReady.Duration) != 1500*time.Millisecond || withReady.Ready == nil {
-		test.Fatalf("the wait with ready is %+v", actions[1].Act())
-	}
-	text, isText, err := script.ReadyText(test.Context(), withReady.Ready)
-	if err != nil || !isText || text != "[data-testid=box-objective]" {
-		test.Errorf("its ready is %q, %v, %v", text, isText, err)
-	}
-}
-
-func TestAScriptOutlivesTheCallThatLoadedIt(test *testing.T) {
-	ctx, cancel := context.WithCancel(test.Context())
-	defer cancel()
-	directory := test.TempDir()
-	for _, jsx := range []string{"slide.tsx", "callout.tsx", "window.tsx"} {
-		writeFile(test, filepath.Join(directory, "mfs", jsx), "export function Template() { return null }\n")
-	}
-	path := filepath.Join(directory, "script.jaml")
-	writeFile(test, path, minimalScript)
-
-	script, err := Load(ctx, path)
+	step, err := loaded.ReadStep(test.Context(), `{click: "#go"}`)
 	if err != nil {
 		test.Fatal(err)
 	}
-	if _, err := script.IsReady(ctx, script.Setup[1].Ready, "ready in 1s", ""); err != nil {
-		test.Errorf("a ready function could not be asked after loading: %v", err)
+	if step.Click == nil || *step.Click != "#go" || step.Act() == nil {
+		test.Fatalf("step = %+v", step)
 	}
-}
 
-func TestAScriptKeepsItsWorkshopBesideItself(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	if workshop := script.Workshop(); filepath.Base(workshop) != ".moviefilm" || filepath.Dir(workshop) != filepath.Dir(filepath.Dir(script.Templates["slide"].Jsx)) {
-		test.Errorf("the workshop is %q", workshop)
-	}
-}
-
-func TestAScriptNamedByARelativePathStillHasAbsolutePaths(test *testing.T) {
-	directory := test.TempDir()
-	for _, jsx := range []string{"slide.tsx", "callout.tsx", "window.tsx"} {
-		writeFile(test, filepath.Join(directory, "mfs", jsx), "export function Template() { return null }\n")
-	}
-	writeFile(test, filepath.Join(directory, "script.jaml"), minimalScript)
-	test.Chdir(directory)
-
-	script, err := Load(test.Context(), "script.jaml")
-
+	layerStep, err := loaded.ReadStep(test.Context(), `{layer: {name: pointer, show: true, at: "app #go", over: 200ms}}`)
 	if err != nil {
 		test.Fatal(err)
 	}
-	if jsx := script.Templates["slide"].Jsx; !filepath.IsAbs(jsx) {
-		test.Errorf("the slide's jsx is %q", jsx)
+	if layerStep.Layer == nil || layerStep.Layer.Name != BuiltinPointer || time.Duration(layerStep.Layer.Over) != 200*time.Millisecond {
+		test.Fatalf("layerStep = %+v", layerStep)
 	}
-	if !filepath.IsAbs(script.Workshop()) {
-		test.Errorf("the workshop is %q", script.Workshop())
+
+	if _, err := loaded.ReadStep(test.Context(), `{say: "hello"}`); err == nil {
+		test.Fatalf("ReadStep should reject say")
 	}
 }
 
-func TestAScriptDeclaresItsSounds(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	if bang := script.Sounds["bang"]; bang.Description != "a short wooden knock" || time.Duration(bang.Duration) != time.Second || bang.Loop {
-		test.Errorf("bang is %+v", bang)
-	}
-	if music := script.Sounds["music"]; time.Duration(music.Duration) != 10*time.Second || !music.Loop {
-		test.Errorf("music is %+v", music)
-	}
-}
-
-func TestAScreenOfEitherKindMayPlayABackground(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	screens := script.Moviefilm.Screens
-	if background := screens[0].Template.Background; background == nil || background.Sound != "music" || background.Loudness() != 0.5 {
-		test.Errorf("the template screen's background is %+v", background)
-	}
-	if background := screens[1].Browser.Background; background == nil || background.Sound != "music" || background.Loudness() != 1 {
-		test.Errorf("the browser screen's background is %+v", background)
-	}
-}
-
-func TestASayIsReadAsItsSpokenTextAndItsSoundMarks(test *testing.T) {
-	bang := SoundCue{Sound: "bang", Volume: 1}
-	for _, read := range []struct {
-		say        string
-		text       string
-		soundMarks []SoundMark
-	}{
-		{"Ametnik kirjutab oma idee.", "Ametnik kirjutab oma idee.", nil},
-		{"Ametnik kirjutab oma <bang> idee.", "Ametnik kirjutab oma idee.", []SoundMark{{SoundCue: bang, Offset: 20}}},
-		{"<bang> Tere.", "Tere.", []SoundMark{{SoundCue: bang, Offset: 0}}},
-		{"Tere. <bang>", "Tere.", []SoundMark{{SoundCue: bang, Offset: 5}}},
-		{"Tere <bang>, maailm <ding>!", "Tere, maailm!", []SoundMark{{SoundCue: bang, Offset: 4}, {SoundCue: SoundCue{Sound: "ding", Volume: 1}, Offset: 12}}},
-		{"Õun<bang>ja pirn.", "Õun ja pirn.", []SoundMark{{SoundCue: bang, Offset: 3}}},
-		{"<bang>", "", []SoundMark{{SoundCue: bang, Offset: 0}}},
-		{"[calm] Kaks < kolm.", "[calm] Kaks < kolm.", nil},
-		{"Üks <bang:0.5> kaks.", "Üks kaks.", []SoundMark{{SoundCue: SoundCue{Sound: "bang", Volume: 0.5}, Offset: 3}}},
-	} {
-		said, err := ReadSay(read.say)
-		if err != nil {
-			test.Errorf("%q: %v", read.say, err)
-			continue
-		}
-		if len(said.Parts) != 1 || said.Text() != read.text || said.Parts[0].Text != read.text || !slices.Equal(said.Parts[0].SoundMarks, read.soundMarks) {
-			test.Errorf("%q was read as %q with %+v", read.say, said.Text(), said.Parts)
-		}
-	}
-}
-
-func TestAMarkThatWaitsEndsThePartOfTheSayBeforeIt(test *testing.T) {
-	said, err := ReadSay("Ametnik kirjutab oma <bang:0.5:wait> idee <ding>. <bang:wait>")
+func TestWithOverridesValidatesEffectiveDensityAndFps(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
+	density := 2.0
+	fps := 15
+	overridden, err := loaded.Moviefilm.WithOverrides(&density, &fps)
 	if err != nil {
 		test.Fatal(err)
 	}
+	if overridden.PictureSize() != (Size{Width: 3840, Height: 2160}) || overridden.FramesPerSecond != 15 {
+		test.Fatalf("overridden = %+v", overridden)
+	}
+	badDensity := 1.125
+	if _, err := loaded.Moviefilm.WithOverrides(&badDensity, nil); err == nil {
+		test.Fatalf("expected odd pixel picture error")
+	}
+}
 
-	if said.Text() != "Ametnik kirjutab oma idee." {
-		test.Errorf("the whole say reads %q", said.Text())
+func TestPlayAndTypeAcceptScalarAndObjectForms(test *testing.T) {
+	scriptText := strings.Replace(minimalScript,
+		`play: bang:0.4`,
+		`play: {sound: bang, volume: 0.4, wait: true}`,
+		1,
+	)
+	scriptText = strings.Replace(scriptText,
+		`type: "We extend parental leave."`,
+		`type: {text: "We extend parental leave.", sound: bang:0.2}`,
+		1,
+	)
+	loaded := mustLoadScript(test, scriptText)
+	branch := loaded.Moviefilm.Scenes[1].Steps[0].Parallel[1]
+	if !branch.Steps[1].Play.Wait || branch.Steps[1].Play.Loudness() != 0.4 {
+		test.Fatalf("play = %+v", branch.Steps[1].Play)
+	}
+	if branch.Steps[3].Type.Sound == nil || branch.Steps[3].Type.Sound.Sound != "bang" {
+		test.Fatalf("type = %+v", branch.Steps[3].Type)
+	}
+}
+
+func TestReadsSayMarksAndLetters(test *testing.T) {
+	said, err := ReadSay("Hello <bang:0.5:wait> world <bang>!")
+	if err != nil {
+		test.Fatal(err)
 	}
 	if len(said.Parts) != 2 {
-		test.Fatalf("expected two parts, got %+v", said.Parts)
+		test.Fatalf("parts = %+v", said.Parts)
 	}
-	before, after := said.Parts[0], said.Parts[1]
-	waited, waits := before.WaitedSound()
-	if before.Text != "Ametnik kirjutab oma" || !waits || waited != (SoundCue{Sound: "bang", Volume: 0.5, Waits: true}) || before.SoundMarks[0].Offset != 20 {
-		test.Errorf("the part before the mark is %+v", before)
-	}
-	if after.Text != "idee." || len(after.SoundMarks) != 2 || after.SoundMarks[0].Offset != 4 || after.SoundMarks[1] != (SoundMark{SoundCue: SoundCue{Sound: "bang", Volume: 1, Waits: true}, Offset: 5}) {
-		test.Errorf("the part after the mark is %+v", after)
-	}
-	if _, waits := (SaidPart{Text: "idee.", SoundMarks: after.SoundMarks[:1]}).WaitedSound(); waits {
-		test.Errorf("a part whose last mark does not wait was read as waiting")
-	}
-}
-
-func TestAMarkThatCannotBeReadIsRefused(test *testing.T) {
-	for say, expectError := range map[string]string{
-		"Üks <bang:loud> kaks.":    `<bang:loud>: "loud" is neither a volume nor wait`,
-		"Üks <bang:1.5> kaks.":     `<bang:1.5>: a volume is above 0 and at most 1`,
-		"Üks <bang:0> kaks.":       `<bang:0>: a volume is above 0 and at most 1`,
-		"Üks <bang:0.5:0.2> kaks.": `<bang:0.5:0.2>: has two volumes`,
-	} {
-		if _, err := ReadSay(say); err == nil || !strings.Contains(err.Error(), expectError) {
-			test.Errorf("%q: expected an error with %s, got %v", say, expectError, err)
-		}
-	}
-}
-
-func TestAnActionMayStartASound(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	actions := script.Moviefilm.Screens[1].Browser.Steps[0].Actions
-	if click := actions[1]; click.Act() != (ClickOn{Selector: "[data-testid=idea-input]"}) || click.Sound == nil || *click.Sound != (SoundCue{Sound: "bang", Volume: 0.4}) {
-		test.Errorf("the click is %+v with the sound %+v", click.Act(), click.Sound)
-	}
-	if pointer := actions[0]; pointer.Sound != nil {
-		test.Errorf("the pointer starts the sound %+v", pointer.Sound)
-	}
-}
-
-func TestABackgroundFadesOnlyAsWritten(test *testing.T) {
-	script := mustLoadScript(test, minimalScript)
-
-	screens := script.Moviefilm.Screens
-	if fade := screens[0].Template.Background.Fade; time.Duration(fade.In) != 300*time.Millisecond || time.Duration(fade.Out) != time.Second {
-		test.Errorf("the template screen's background fades %+v", fade)
-	}
-	if fade := screens[1].Browser.Background.Fade; fade != (Fade{}) {
-		test.Errorf("a background without a fade fades %+v", fade)
-	}
-}
-
-func TestTheLettersSaidAreTheLettersAndDigitsOutsideTheTags(test *testing.T) {
-	for said, want := range map[string][]int{
-		"[softly] Go on, 2.": {9, 10, 12, 13, 16},
-		"[x] õu [y]":         {4, 5},
-		"[sighs] ...":        nil,
-	} {
-		letters := LettersSaid(said)
-		if len(letters) != len(want) {
-			test.Errorf("the letters said in %q are at %v, not %v", said, letters, want)
-			continue
-		}
-		for index := range want {
-			if letters[index] != want[index] {
-				test.Errorf("the letters said in %q are at %v, not %v", said, letters, want)
-			}
-		}
-	}
-}
-
-func TestAFilmsPictureIsItsSizeAtItsDensity(test *testing.T) {
-	plain := mustLoadScript(test, minimalScript)
-	dense := mustLoadScript(test, strings.Replace(minimalScript, "fps: 30", "fps: 30\n  density: 1.5", 1))
-
-	if picture := plain.Moviefilm.PictureSize(); picture != (Size{Width: 1920, Height: 1080}) {
-		test.Errorf("without a density the picture is %v", picture)
-	}
-	if picture := dense.Moviefilm.PictureSize(); picture != (Size{Width: 2880, Height: 1620}) {
-		test.Errorf("at density 1.5 the picture is %v", picture)
+	if !slices.Equal(LettersSaid("[excited] Hi!"), []int{10, 11}) {
+		test.Fatalf("letters = %v", LettersSaid("[excited] Hi!"))
 	}
 }

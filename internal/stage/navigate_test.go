@@ -36,19 +36,22 @@ voices:
   mascot: {provider: silent, model: none, id: none, default: true}
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
   captions: {burn: false, file: false}
-  screens:
-    - browser:
-        start: ${config.app + "/leaving"}
-        ready: "#go"
-        steps:
-          - say: "Leaving."
-            actions:
-              - emit: {event: click, selector: "#go"}
-              - wait: {duration: 0s, ready: "${ (text, url) => url.endsWith('/arrived') && text.includes('arrived') }"}
+  scenes:
+    - id: leaving
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/leaving"}
+            ready: "#go"
+      steps:
+        - parallel:
+            - say: "Leaving."
+            - steps:
+                - click: "#go"
+                - wait: {ready: "${ (text, url) => url.endsWith('/arrived') && text.includes('arrived') }"}
 `
 
 func TestAReadyFunctionOutlastsAPageThatGoesToAnother(test *testing.T) {
@@ -76,14 +79,14 @@ func TestAReadyFunctionOutlastsAPageThatGoesToAnother(test *testing.T) {
 		test.Fatal(err)
 	}
 	test.Cleanup(func() { stage.Close() })
-	plannedScreen, err := film.PlanScreen(ctx, loaded.Moviefilm.Screens[0])
+	plannedScene, err := film.PlanScene(ctx, 0, loaded.Moviefilm.Scenes[0])
 	if err != nil {
 		test.Fatal(err)
 	}
 
 	for visit := range 6 {
 		recorded := &_RecordedPicture{}
-		if _, err := stage.PlayScreen(ctx, plannedScreen.ScreenPlay, recorded); err != nil {
+		if _, err := stage.PlayScene(ctx, plannedScene.ScenePlay, recorded); err != nil {
 			test.Fatalf("visit %d: the wait for the page it went to failed: %v", visit, err)
 		}
 		if last := recorded.colorAt(test, -1, 320, 100); !isGreen(last) {

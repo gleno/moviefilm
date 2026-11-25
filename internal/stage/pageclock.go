@@ -23,9 +23,11 @@ var buildPageClock = sync.OnceValues(func() (string, error) {
 })
 
 const (
-	holdPageClock = "() => window.moviefilmClock.hold()"
-	stepPageClock = "(by) => window.moviefilmClock.step(by)"
-	livePageClock = "() => window.moviefilmClock.live()"
+	holdPageClock     = "() => window.moviefilmClock.hold()"
+	stepPageClock     = "(by) => window.moviefilmClock.step(by)"
+	stepHeldPageClock = "(by) => window.moviefilmClock.stepHeld(by)"
+	finishPageAnims   = "() => window.moviefilmClock.finishAnimations()"
+	livePageClock     = "() => window.moviefilmClock.live()"
 )
 
 func (stage *Stage) startPageClocks() error {
@@ -45,7 +47,20 @@ func (stage *Stage) holdPageClocks() error {
 }
 
 func (stage *Stage) stepPageClocks(by time.Duration, cut <-chan struct{}) error {
-	return stage.inEveryFrame(cut, stepPageClock, float64(by)/float64(time.Millisecond))
+	return stage.inEveryFrame(cut, stepHeldPageClock, float64(by)/float64(time.Millisecond))
+}
+
+func (stage *Stage) stepMainFrameClock(by time.Duration) error {
+	if by <= 0 {
+		return nil
+	}
+	_, err := stage.page.MainFrame().Evaluate(stepPageClock, float64(by)/float64(time.Millisecond))
+	return fault.Wrap(err, "stage: stepping the stage clock")
+}
+
+func (stage *Stage) finishStageAnimations() error {
+	_, err := stage.page.MainFrame().Evaluate(finishPageAnims)
+	return fault.Wrap(err, "stage: settling stage animations")
 }
 
 func (stage *Stage) letPageClocksLive() error {

@@ -24,14 +24,15 @@ templates:
     jsx: slide.tsx
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
-  screens:
-    - template:
-        name: slide
-        steps:
-          - say: "One."
+  scenes:
+    - id: one
+      layers:
+        - name: slide
+          template: slide
+      steps:
+        - say: "One."
 `
 
 type _Started struct {

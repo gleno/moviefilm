@@ -19,6 +19,7 @@ import (
 type Cached struct {
 	Synthesizer Synthesizer
 	Directory   string
+	ReadOnly    bool
 }
 
 func (cached Cached) SynthesizeSound(ctx context.Context, sound script.Sound) (Clip, error) {
@@ -30,6 +31,9 @@ func (cached Cached) SynthesizeSound(ctx context.Context, sound script.Sound) (C
 	clip, err = cached.Synthesizer.SynthesizeSound(ctx, sound)
 	if err != nil {
 		return Clip{}, err
+	}
+	if cached.ReadOnly {
+		return clip, nil
 	}
 	return clip, writeClip(path, clip)
 }

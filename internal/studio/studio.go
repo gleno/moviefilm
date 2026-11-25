@@ -26,6 +26,7 @@ const (
 
 type Opening struct {
 	ScriptPath string
+	OutputPath string
 	Provide    func(ctx context.Context, loaded script.Script) context.Context
 }
 
@@ -36,14 +37,6 @@ type Studio struct {
 }
 
 func Open(ctx context.Context, opening Opening) (*Studio, error) {
-	return openIn(ctx, opening, _Replaying{})
-}
-
-func OpenTake(ctx context.Context, opening Opening) (*Studio, error) {
-	return openIn(ctx, opening, &_Taking{filmedScreens: map[int]film.FilmedScreen{}})
-}
-
-func openIn(ctx context.Context, opening Opening, manner _Manner) (*Studio, error) {
 	ctx, close := context.WithCancel(ctx)
 	opened, err := stage.OpenEmpty(ctx)
 	if err != nil {
@@ -53,13 +46,13 @@ func openIn(ctx context.Context, opening Opening, manner _Manner) (*Studio, erro
 	situation := newSituation()
 	studio := &Studio{
 		session: &_Session{
-			opening:   opening,
-			root:      ctx,
-			stage:     opened,
-			clock:     newPausedClock(),
-			situation: situation,
-			sources:   _Sources{paths: []string{opening.ScriptPath}},
-			manner:    manner,
+			opening:      opening,
+			root:         ctx,
+			stage:        opened,
+			clock:        newPausedClock(),
+			situation:    situation,
+			sources:      _Sources{paths: []string{opening.ScriptPath}},
+			filmedScenes: map[int]film.FilmedScene{},
 		},
 		situation: situation,
 		close:     close,
@@ -107,39 +100,27 @@ func (studio *Studio) Play() error {
 
 func (studio *Studio) Pause() { act(studio.session, (*_Session).pause) }
 
-func (studio *Studio) Goto(ctx context.Context, position Position) error {
+func (studio *Studio) Goto(ctx context.Context, address string, play bool) error {
 	_, err := take(studio.session, func(session *_Session) (struct{}, error) {
-		err := session.jump(position)
-		session.awaitStillness(ctx)
-		return struct{}{}, err
+		return struct{}{}, session.gotoAddress(ctx, address, play)
 	})
 	return err
 }
 
-func (studio *Studio) FilmScreen(ctx context.Context, screen int) (Filmed, error) {
-	return take(studio.session, func(session *_Session) (Filmed, error) { return session.manner.filmScreen(session, screen) })
+func (studio *Studio) Shot(ctx context.Context, request ShotRequest) (ShotResult, error) {
+	return take(studio.session, func(session *_Session) (ShotResult, error) { return session.shoot(ctx, request) })
 }
 
-func (studio *Studio) Assemble(ctx context.Context) (Assembled, error) {
-	return take(studio.session, func(session *_Session) (Assembled, error) { return session.manner.assemble(ctx, session) })
+func (studio *Studio) Film(ctx context.Context, request FilmRequest) (Filmed, error) {
+	return take(studio.session, func(session *_Session) (Filmed, error) { return session.filmRange(ctx, request) })
 }
 
-type Look struct {
-	At    *Position
-	After time.Duration
+func (studio *Studio) Assemble(ctx context.Context, output string) (Assembled, error) {
+	return take(studio.session, func(session *_Session) (Assembled, error) { return session.assemble(ctx, output) })
 }
 
-func (studio *Studio) Shot(ctx context.Context, look Look) ([]byte, error) {
-	return take(studio.session, func(session *_Session) ([]byte, error) { return session.shoot(ctx, look) })
-}
-
-func (studio *Studio) ShowAlone(shown stage.Shown) error {
-	_, err := take(studio.session, func(session *_Session) (struct{}, error) { return struct{}{}, session.showAlone(shown) })
-	return err
-}
-
-func (studio *Studio) PerformAction(ctx context.Context, written string) error {
-	_, err := take(studio.session, func(session *_Session) (struct{}, error) { return struct{}{}, session.performAction(ctx, written) })
+func (studio *Studio) PerformStep(ctx context.Context, written string) error {
+	_, err := take(studio.session, func(session *_Session) (struct{}, error) { return struct{}{}, session.performStep(ctx, written) })
 	return err
 }
 
@@ -152,14 +133,21 @@ type Question struct {
 func (studio *Studio) Inspect(ctx context.Context, question Question) (any, error) {
 	return take(studio.session, func(session *_Session) (any, error) {
 		session.awaitStillness(ctx)
+		if question.Expression != "" {
+			result, err := session.stage.Evaluate(question.Side, question.Expression)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"result": result}, nil
+		}
 		return session.stage.Inspect(question.Side, question.Selector)
 	})
 }
 
-func (studio *Studio) Evaluate(ctx context.Context, question Question) (any, error) {
-	return take(studio.session, func(session *_Session) (any, error) {
+func (studio *Studio) Audit(ctx context.Context) (stage.AuditReport, error) {
+	return take(studio.session, func(session *_Session) (stage.AuditReport, error) {
 		session.awaitStillness(ctx)
-		return session.stage.Evaluate(question.Side, question.Expression)
+		return session.stage.Audit()
 	})
 }
 

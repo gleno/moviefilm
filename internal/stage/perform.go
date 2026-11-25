@@ -2,7 +2,9 @@ package stage
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
@@ -38,21 +40,160 @@ func clockOf(ctx context.Context) film.PlayClock {
 	return film.WallClock{}
 }
 
-func (hands _Hands) Point(selector string, glide time.Duration) error {
-	box, exists, err := hands.findBox(selector)
+func (hands _Hands) UpdateLayer(update script.LayerUpdate, over time.Duration) error {
+	state := hands.stage.liveLayers[update.Name]
+	if state == nil {
+		if update.Name == script.BuiltinPointer {
+			state = &_LayerState{
+				name:      script.BuiltinPointer,
+				template:  builtinPointer,
+				arguments: map[string]any{},
+				zIndex:    1500,
+				isOverlay: true,
+			}
+			hands.stage.liveLayers[update.Name] = state
+		} else {
+			return fault.Errorf("stage: no layer named %q", update.Name)
+		}
+	}
+	if len(update.Arguments) > 0 {
+		if state.arguments == nil {
+			state.arguments = map[string]any{}
+		}
+		maps.Copy(state.arguments, update.Arguments)
+	}
+	if update.State != "" {
+		state.state = update.State
+	}
+	if update.Show != nil {
+		state.visible = *update.Show
+	}
+	if update.At != "" {
+		state.at = update.At
+	}
+	if !state.visible {
+		_, err := hands.stage.call("hideLayer", state.name)
+		return fault.Coalesce(err, hands.stage.takePageError())
+	}
+	var containerBox any
+	if state.place != nil {
+		box, err := hands.resolvePlace(*state.place, state.name)
+		if err != nil {
+			return err
+		}
+		containerBox = box
+	}
+	shown := map[string]any{
+		"args":  nonNilMap(state.arguments),
+		"state": state.state,
+	}
+	if state.at != "" {
+		targetBox, err := hands.findTargetBox(state.at, state.name)
+		if err != nil {
+			return err
+		}
+		shown["at"] = targetBox
+	}
+	if over > 0 {
+		shown["over"] = over.Milliseconds()
+	}
+	var err error
+	if !state.mounted {
+		_, err = hands.stage.call("mountLayer", state.name, state.template, shown, containerBox, state.zIndex)
+		state.mounted = err == nil
+	} else {
+		_, err = hands.stage.call("updateLayer", state.name, shown, containerBox)
+	}
 	if err != nil {
 		return err
 	}
-	if !exists {
-		return fault.Errorf("stage: the pointer has no %s to point at", selector)
+	if err := hands.stage.takePageError(); err != nil {
+		return err
 	}
-	_, err = hands.stage.call("movePointer", map[string]any{"visible": true, "x": box.centerX(), "y": box.centerY(), "glide": glide.Milliseconds()})
-	return err
+	if over > 0 {
+		return hands.Rest(over)
+	}
+	return nil
 }
 
-func (hands _Hands) HidePointer() error {
-	_, err := hands.stage.call("movePointer", map[string]any{"visible": false, "x": 0, "y": 0, "glide": 0})
-	return err
+func (hands _Hands) resolvePlace(place script.Place, layerName string) (_Box, error) {
+	surroundings := _Surroundings{stage: hands.stage.size}
+	if place.Popover != nil {
+		anchor, err := hands.findTargetBox(place.Popover.Of, layerName)
+		if err != nil {
+			return _Box{}, err
+		}
+		surroundings.anchor = &anchor
+	}
+	return placeBox(place, surroundings), nil
+}
+
+func (hands _Hands) findTargetBox(target string, forLayer string) (_Box, error) {
+	targetLayer, selector, ok := script.SplitTarget(target)
+	if !ok {
+		return _Box{}, fault.Errorf("stage: layer %q target %q is not \"<layer> <selector>\"", forLayer, target)
+	}
+	if targetLayer == hands.stage.browserLayerName || targetLayer == "app" {
+		return hands.findAppBox(targetLayer, selector, forLayer)
+	}
+	raw, err := hands.stage.call("measureInLayer", targetLayer, selector)
+	if err != nil {
+		return _Box{}, err
+	}
+	if raw == nil {
+		return _Box{}, fault.Errorf("stage: layer %q could not find visible %q in layer %q", forLayer, selector, targetLayer)
+	}
+	box, err := decodeBox(raw)
+	if err != nil || box.Width <= 0 || box.Height <= 0 {
+		return _Box{}, fault.Errorf("stage: layer %q target %q in layer %q has 0x0 size", forLayer, selector, targetLayer)
+	}
+	return box, nil
+}
+
+func (hands _Hands) findAppBox(targetLayer string, selector string, forLayer string) (_Box, error) {
+	appFrame := hands.stage.app()
+	if appFrame == nil {
+		return _Box{}, fault.Errorf("stage: layer %q cannot target %q because no browser layer is active", forLayer, selector)
+	}
+	element := appFrame.Locator(selector).First()
+	count, err := element.Count()
+	if err != nil {
+		return _Box{}, fault.Wrapf(err, "stage: looking for %s in %s", selector, targetLayer)
+	}
+	if count == 0 {
+		return _Box{}, fault.Errorf("stage: layer %q target %q not found in layer %q", forLayer, selector, targetLayer)
+	}
+	boundingBox, err := element.BoundingBox()
+	if err != nil {
+		return _Box{}, fault.Wrapf(err, "stage: measuring %s in %s", selector, targetLayer)
+	}
+	if boundingBox == nil || boundingBox.Width <= 0 || boundingBox.Height <= 0 {
+		return _Box{}, fault.Errorf("stage: layer %q target %q in layer %q is hidden or 0x0", forLayer, selector, targetLayer)
+	}
+	box := _Box{X: boundingBox.X, Y: boundingBox.Y, Width: boundingBox.Width, Height: boundingBox.Height}
+	rawAppBox, err := hands.stage.call("appBox")
+	if err == nil && rawAppBox != nil {
+		if frameBox, err := decodeBox(rawAppBox); err == nil && !box.intersects(frameBox) {
+			return _Box{}, fault.Errorf("stage: layer %q target %q in layer %q is scrolled outside the visible app viewport", forLayer, selector, targetLayer)
+		}
+	}
+	return box, nil
+}
+
+func decodeBox(raw any) (_Box, error) {
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return _Box{}, err
+	}
+	var box _Box
+	return box, json.Unmarshal(encoded, &box)
+}
+
+func nonNilMap(values map[string]any) map[string]any {
+	if values == nil {
+		return map[string]any{}
+	}
+	return values
 }
 
 func (hands _Hands) Click(selector string) error {
@@ -95,25 +236,18 @@ func (hands _Hands) ScrollTo(selector string) error {
 	return fault.Wrapf(hands.stage.app().Locator(selector).First().ScrollIntoViewIfNeeded(), "stage: scrolling to %s", selector)
 }
 
-func (hands _Hands) GoTo(address string) error {
-	_, err := hands.stage.app().Goto(address)
-	return fault.Wrapf(err, "stage: going to %s", address)
+func (hands _Hands) Open(address string, ready *jaml.Expression) error {
+	if _, err := hands.stage.app().Goto(address); err != nil {
+		return fault.Wrapf(err, "stage: going to %s", address)
+	}
+	return hands.AwaitReady(ready)
 }
 
 func (hands _Hands) Rest(length time.Duration) error {
+	if length <= 0 {
+		return nil
+	}
 	return hands.clock.SleepUntil(hands.ctx, hands.clock.Now().Add(length))
-}
-
-func (hands _Hands) findBox(selector string) (_Box, bool, error) {
-	element := hands.stage.app().Locator(selector).First()
-	if found, err := element.Count(); err != nil || found == 0 {
-		return _Box{}, false, fault.Wrapf(err, "stage: looking for %s", selector)
-	}
-	boundingBox, err := element.BoundingBox()
-	if err != nil || boundingBox == nil {
-		return _Box{}, false, fault.Wrapf(err, "stage: measuring %s", selector)
-	}
-	return _Box{X: boundingBox.X, Y: boundingBox.Y, Width: boundingBox.Width, Height: boundingBox.Height}, true, nil
 }
 
 func (hands _Hands) AwaitReady(ready *jaml.Expression) error {

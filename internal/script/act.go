@@ -12,7 +12,6 @@ import (
 )
 
 const (
-	pointerGlideLength   = 600 * time.Millisecond
 	typedCharacterLength = 80 * time.Millisecond
 	typedCharacterSwing  = 30 * time.Millisecond
 	quickestKeystroke    = 50 * time.Millisecond
@@ -39,13 +38,12 @@ type Keystroke struct {
 }
 
 type Hands interface {
-	Point(selector string, glide time.Duration) error
-	HidePointer() error
+	UpdateLayer(update LayerUpdate, over time.Duration) error
 	Click(selector string) error
 	Type(keystrokes []Keystroke) error
 	Press(key string) error
 	ScrollTo(selector string) error
-	GoTo(address string) error
+	Open(address string, ready *jaml.Expression) error
 	Rest(length time.Duration) error
 	AwaitReady(ready *jaml.Expression) error
 }
@@ -64,23 +62,19 @@ func (pace Pace) Of(length time.Duration) time.Duration {
 	return length
 }
 
-type PointAt struct{ Selector string }
-
-func (pointAt PointAt) Length() (time.Duration, bool) { return pointerGlideLength, true }
-
-func (PointAt) SoundsAt() []time.Duration { return onceAsItStarts() }
-
-func (pointAt PointAt) PerformWith(hands Hands, pace Pace) error {
-	return hands.Point(pointAt.Selector, pace.Of(pointerGlideLength))
+type UpdateLayerAct struct {
+	Update LayerUpdate
 }
 
-type HidePointer struct{}
+func (updateLayer UpdateLayerAct) Length() (time.Duration, bool) {
+	return time.Duration(updateLayer.Update.Over), true
+}
 
-func (HidePointer) Length() (time.Duration, bool) { return 0, true }
+func (UpdateLayerAct) SoundsAt() []time.Duration { return nil }
 
-func (HidePointer) SoundsAt() []time.Duration { return onceAsItStarts() }
-
-func (HidePointer) PerformWith(hands Hands, _ Pace) error { return hands.HidePointer() }
+func (updateLayer UpdateLayerAct) PerformWith(hands Hands, pace Pace) error {
+	return hands.UpdateLayer(updateLayer.Update, pace.Of(time.Duration(updateLayer.Update.Over)))
+}
 
 type ClickOn struct{ Selector string }
 
@@ -250,7 +244,7 @@ func (wait Wait) Length() (time.Duration, bool) {
 	return time.Duration(wait.Duration), wait.Ready == nil
 }
 
-func (Wait) SoundsAt() []time.Duration { return onceAsItStarts() }
+func (Wait) SoundsAt() []time.Duration { return nil }
 
 func (wait Wait) PerformWith(hands Hands, pace Pace) error {
 	if err := hands.Rest(pace.Of(time.Duration(wait.Duration))); err != nil {
@@ -262,10 +256,15 @@ func (wait Wait) PerformWith(hands Hands, pace Pace) error {
 	return hands.AwaitReady(wait.Ready)
 }
 
-type GoTo struct{ Address string }
+type OpenPage struct {
+	Url   string
+	Ready *jaml.Expression
+}
 
-func (goTo GoTo) Length() (time.Duration, bool) { return 0, true }
+func (openPage OpenPage) Length() (time.Duration, bool) { return 0, openPage.Ready == nil }
 
-func (GoTo) SoundsAt() []time.Duration { return onceAsItStarts() }
+func (OpenPage) SoundsAt() []time.Duration { return nil }
 
-func (goTo GoTo) PerformWith(hands Hands, _ Pace) error { return hands.GoTo(goTo.Address) }
+func (openPage OpenPage) PerformWith(hands Hands, _ Pace) error {
+	return hands.Open(openPage.Url, openPage.Ready)
+}

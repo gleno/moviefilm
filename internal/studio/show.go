@@ -4,31 +4,47 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gleno/fault"
 
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/sound"
+	"github.com/gleno/moviefilm/internal/stage"
 )
 
 type Position struct {
-	Screen int `json:"screen"`
-	Beat   int `json:"beat"`
+	Scene   int     `json:"scene"`
+	SceneId string  `json:"sceneId,omitzero"`
+	Beat    int     `json:"beat"`
+	Time    float64 `json:"time"`
+}
+
+type AnchorInfo struct {
+	Name  string  `json:"name"`
+	Scene int     `json:"scene"`
+	At    float64 `json:"at"`
 }
 
 type State struct {
-	Status   string        `json:"status"`
-	Note     string        `json:"note,omitzero"`
-	Problem  string        `json:"problem,omitzero"`
-	Position Position      `json:"position"`
-	Size     script.Size   `json:"size"`
-	Screens  []ScreenState `json:"screens"`
-	Clips    []string      `json:"clips,omitzero"`
-	Console  []string      `json:"console,omitzero"`
+	Status      string              `json:"status"`
+	Note        string              `json:"note,omitzero"`
+	Problem     string              `json:"problem,omitzero"`
+	Position    Position            `json:"position"`
+	Size        script.Size         `json:"size"`
+	Scenes      []SceneState        `json:"scenes"`
+	Anchors     []AnchorInfo        `json:"anchors,omitzero"`
+	Layers      []stage.LayerReport `json:"layers,omitzero"`
+	Diagnostics []film.Diagnostic   `json:"diagnostics,omitzero"`
+	Clips       []string            `json:"clips,omitzero"`
+	Console     []string            `json:"console,omitzero"`
 }
 
-type ScreenState struct {
-	Kind   string  `json:"kind"`
-	Name   string  `json:"name"`
+type SceneState struct {
+	Id     string  `json:"id"`
 	Length float64 `json:"length"`
 	Beats  []Beat  `json:"beats"`
 }
@@ -40,11 +56,11 @@ type Beat struct {
 }
 
 type _Show struct {
-	ctx            context.Context
-	loaded         script.Script
-	plannedScreens []film.PlannedScreen
-	beats          [][]film.Position
-	clips          map[string]sound.Clip
+	ctx           context.Context
+	loaded        script.Script
+	plannedScenes []film.PlannedScene
+	beats         [][]film.Position
+	clips         map[string]sound.Clip
 }
 
 func keyOf(clip sound.Clip) string {
@@ -55,42 +71,86 @@ func keyOf(clip sound.Clip) string {
 	return hex.EncodeToString(sum[:8]) + "." + clip.Format
 }
 
-func (show *_Show) rehearse(plannedScreens []film.PlannedScreen) {
-	show.plannedScreens = plannedScreens
+func (show *_Show) rehearse(plannedScenes []film.PlannedScene) {
+	show.plannedScenes = plannedScenes
 	show.clips = map[string]sound.Clip{}
 	show.beats = nil
-	for _, plannedScreen := range plannedScreens {
+	for _, plannedScene := range plannedScenes {
 		var beats []film.Position
-		for stretch, played := range plannedScreen.ScreenPlay.Stretches {
+		for stretch, played := range plannedScene.ScenePlay.Stretches {
 			for step, stepPlay := range played.Steps {
-				if !stepPlay.Continues {
+				if !stepPlay.Continues && stepPlay.Anchor == "" {
 					beats = append(beats, film.Position{Stretch: stretch, Step: step})
 				}
 			}
 		}
+		if len(beats) == 0 {
+			beats = []film.Position{{}}
+		}
 		show.beats = append(show.beats, beats)
-		for _, clip := range plannedScreen.Clips() {
+		for _, clip := range plannedScene.Clips() {
 			show.clips[keyOf(clip)] = clip
 		}
 	}
 }
 
 func (show *_Show) clamp(position Position) Position {
-	if len(show.plannedScreens) == 0 {
+	if len(show.plannedScenes) == 0 {
 		return Position{}
 	}
-	position.Screen = min(max(position.Screen, 0), len(show.plannedScreens)-1)
-	position.Beat = min(max(position.Beat, 0), len(show.beats[position.Screen])-1)
+	position.Scene = min(max(position.Scene, 0), len(show.plannedScenes)-1)
+	position.Beat = min(max(position.Beat, 0), len(show.beats[position.Scene])-1)
+	position.SceneId = show.plannedScenes[position.Scene].ScenePlay.Scene.Id
+	position.Time = show.timeAt(position.Scene, show.beats[position.Scene][position.Beat]).Seconds()
 	return position
 }
 
-func (show *_Show) endsItsBed(screen int) bool {
-	bed := show.plannedScreens[screen].Bed
-	return bed != nil && (screen+1 == len(show.plannedScreens) || show.plannedScreens[screen+1].Bed != bed)
+func (show *_Show) timeAt(sceneIndex int, position film.Position) time.Duration {
+	var total time.Duration
+	for index := 0; index < sceneIndex && index < len(show.plannedScenes); index++ {
+		total += show.plannedScenes[index].ScenePlay.TotalLength()
+	}
+	if sceneIndex >= 0 && sceneIndex < len(show.plannedScenes) {
+		total += show.plannedScenes[sceneIndex].ScenePlay.PlannedTimeAt(position)
+	}
+	return total
 }
 
-func (show *_Show) beatOf(screen int, position film.Position) (int, bool) {
-	for beat, starts := range show.beats[screen] {
+func (show *_Show) endsTrack(sceneIndex int, track *film.Track) bool {
+	if sceneIndex+1 >= len(show.plannedScenes) {
+		return true
+	}
+	for _, next := range show.plannedScenes[sceneIndex+1].Tracks {
+		if next == track {
+			return false
+		}
+	}
+	return true
+}
+
+func (show *_Show) trackSpanLengthFrom(sceneIndex int, track *film.Track) time.Duration {
+	var length time.Duration
+	for index := sceneIndex; index < len(show.plannedScenes); index++ {
+		hasTrack := false
+		for _, candidate := range show.plannedScenes[index].Tracks {
+			if candidate == track {
+				hasTrack = true
+				break
+			}
+		}
+		if !hasTrack {
+			break
+		}
+		length += show.plannedScenes[index].ScenePlay.TotalLength()
+	}
+	return length
+}
+
+func (show *_Show) beatOf(sceneIndex int, position film.Position) (int, bool) {
+	if sceneIndex < 0 || sceneIndex >= len(show.beats) {
+		return 0, false
+	}
+	for beat, starts := range show.beats[sceneIndex] {
 		if starts == position {
 			return beat, true
 		}
@@ -98,47 +158,93 @@ func (show *_Show) beatOf(screen int, position film.Position) (int, bool) {
 	return 0, false
 }
 
-func (show *_Show) screenStates() []ScreenState {
-	screenStates := []ScreenState{}
-	for screen, plannedScreen := range show.plannedScreens {
-		screenState := ScreenState{Kind: "browser", Beats: []Beat{}}
-		if template := plannedScreen.ScreenPlay.Screen.Template; template != nil {
-			screenState.Kind, screenState.Name = "template", template.Name
-		}
-		screenPlay := plannedScreen.ScreenPlay
-		length := screenPlay.LengthFrom(0)
-		screenState.Length = length.Seconds()
-		for _, position := range show.beats[screen] {
-			stepPlay := screenPlay.Stretches[position.Stretch].Steps[position.Step]
-			screenState.Beats = append(screenState.Beats, Beat{
-				At:      (length - screenPlay.LengthFrom(position.Stretch) + stepPlay.At).Seconds(),
-				Caption: stepPlay.Caption,
-				Actions: len(stepPlay.Actions),
-			})
-		}
-		screenStates = append(screenStates, screenState)
+func (show *_Show) nearestBeat(sceneIndex int, position film.Position) int {
+	if sceneIndex < 0 || sceneIndex >= len(show.beats) {
+		return 0
 	}
-	return screenStates
+	chosen := 0
+	for beat, starts := range show.beats[sceneIndex] {
+		if !position.Before(starts) {
+			chosen = beat
+		}
+	}
+	return chosen
 }
 
-func (show *_Show) browserScreensToHurryBefore(screen int) []int {
-	next := screen
-	for next < len(show.plannedScreens) && show.plannedScreens[next].ScreenPlay.Screen.Browser == nil {
-		next++
-	}
-	if next == len(show.plannedScreens) || show.plannedScreens[next].ScreenPlay.Screen.Browser.Start != "" {
-		return nil
-	}
-	var hurried []int
-	for earlier := next - 1; earlier >= 0; earlier-- {
-		browser := show.plannedScreens[earlier].ScreenPlay.Screen.Browser
-		if browser == nil {
-			continue
+func (show *_Show) sceneStates() []SceneState {
+	sceneStates := []SceneState{}
+	for sceneIndex, plannedScene := range show.plannedScenes {
+		scenePlay := plannedScene.ScenePlay
+		length := scenePlay.TotalLength()
+		sceneState := SceneState{
+			Id:     scenePlay.Scene.Id,
+			Length: length.Seconds(),
+			Beats:  []Beat{},
 		}
-		hurried = append([]int{earlier}, hurried...)
-		if browser.Start != "" {
-			break
+		for _, position := range show.beats[sceneIndex] {
+			var at time.Duration
+			var caption string
+			var actions int
+			if position.Stretch < len(scenePlay.Stretches) && position.Step < len(scenePlay.Stretches[position.Stretch].Steps) {
+				stepPlay := scenePlay.Stretches[position.Stretch].Steps[position.Step]
+				at = scenePlay.PlannedTimeAt(position)
+				caption = stepPlay.Caption
+				if len(stepPlay.Branches) > 0 {
+					for _, branch := range stepPlay.Branches {
+						actions += len(branch.Steps)
+					}
+				} else if stepPlay.Step.Act() != nil {
+					actions = 1
+				}
+			}
+			sceneState.Beats = append(sceneState.Beats, Beat{
+				At:      at.Seconds(),
+				Caption: caption,
+				Actions: actions,
+			})
+		}
+		sceneStates = append(sceneStates, sceneState)
+	}
+	return sceneStates
+}
+
+func (show *_Show) anchorInfos() []AnchorInfo {
+	var anchors []AnchorInfo
+	var offset time.Duration
+	for sceneIndex, plannedScene := range show.plannedScenes {
+		for _, anchor := range plannedScene.Anchors {
+			anchors = append(anchors, AnchorInfo{
+				Name:  anchor.Name,
+				Scene: sceneIndex,
+				At:    (offset + anchor.At).Seconds(),
+			})
+		}
+		offset += plannedScene.ScenePlay.TotalLength()
+	}
+	return anchors
+}
+
+func (show *_Show) resolveAddress(written string) (film.ResolvedPoint, error) {
+	trimmed := strings.TrimSpace(written)
+	if sceneStr, beatStr, hasDot := strings.Cut(trimmed, "."); hasDot {
+		if sceneNum, err1 := strconv.Atoi(sceneStr); err1 == nil {
+			if beatNum, err2 := strconv.Atoi(beatStr); err2 == nil {
+				clamped := show.clamp(Position{Scene: sceneNum, Beat: beatNum})
+				pos := film.Position{}
+				if clamped.Scene < len(show.beats) && clamped.Beat < len(show.beats[clamped.Scene]) {
+					pos = show.beats[clamped.Scene][clamped.Beat]
+				}
+				return film.ResolvedPoint{SceneIndex: clamped.Scene, Position: pos}, nil
+			}
 		}
 	}
-	return hurried
+	if sceneNum, err := strconv.Atoi(trimmed); err == nil {
+		clamped := show.clamp(Position{Scene: sceneNum})
+		return film.ResolvedPoint{SceneIndex: clamped.Scene}, nil
+	}
+	point, err := script.ParsePoint(trimmed)
+	if err != nil {
+		return film.ResolvedPoint{}, fault.Wrapf(err, "invalid point %q", written)
+	}
+	return film.LocatePoint(show.plannedScenes, point)
 }

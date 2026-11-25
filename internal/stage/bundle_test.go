@@ -25,15 +25,16 @@ templates:
     jsx: ../mfs/pictured.tsx
 
 moviefilm:
-  output: out/film.mp4
   size: {width: 640, height: 360}
   fps: 30
   captions: {burn: false, file: false}
-  screens:
-    - template:
-        name: pictured
-        steps:
-          - say: "A picture."
+  scenes:
+    - id: pictured
+      layers:
+        - name: pictured
+          template: pictured
+      steps:
+        - say: "A picture."
 `
 
 func TestATemplateShowsAPictureItImports(test *testing.T) {
@@ -56,13 +57,13 @@ func TestATemplateShowsAPictureItImports(test *testing.T) {
 		test.Fatal(err)
 	}
 	test.Cleanup(func() { stage.Close() })
-	plannedScreen, err := film.PlanScreen(ctx, loaded.Moviefilm.Screens[0])
+	plannedScene, err := film.PlanScene(ctx, 0, loaded.Moviefilm.Scenes[0])
 	if err != nil {
 		test.Fatal(err)
 	}
 
 	recorded := &_RecordedPicture{}
-	if _, err := stage.PlayScreen(ctx, plannedScreen.ScreenPlay, recorded); err != nil {
+	if _, err := stage.PlayScene(ctx, plannedScene.ScenePlay, recorded); err != nil {
 		test.Fatal(err)
 	}
 

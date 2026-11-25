@@ -1,6 +1,7 @@
 package script
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -65,4 +66,83 @@ func (argumentType ArgumentType) accepts(value any) bool {
 		return isBoolean
 	}
 	return false
+}
+
+func (setting *AudioSetting) UnmarshalJSON(written []byte) error {
+	trimmed := bytes.TrimSpace(written)
+	if bytes.Equal(trimmed, []byte("false")) {
+		*setting = AudioSetting{Muted: true}
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("true")) {
+		return fmt.Errorf("audio track must be a track object or false")
+	}
+	var track AudioTrack
+	if err := json.Unmarshal(trimmed, &track); err != nil {
+		return err
+	}
+	*setting = AudioSetting{Track: &track}
+	return nil
+}
+
+func (say *SayStep) UnmarshalJSON(written []byte) error {
+	trimmed := bytes.TrimSpace(written)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return err
+		}
+		*say = SayStep{Text: text}
+		return nil
+	}
+	type _SayObject SayStep
+	var parsed _SayObject
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return err
+	}
+	*say = SayStep(parsed)
+	return nil
+}
+
+func (play *PlayCue) UnmarshalJSON(written []byte) error {
+	trimmed := bytes.TrimSpace(written)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return err
+		}
+		cue, err := ReadSoundCue(text)
+		if err != nil {
+			return err
+		}
+		volume := cue.Volume
+		*play = PlayCue{Sound: cue.Sound, Volume: &volume, Wait: cue.Waits}
+		return nil
+	}
+	type _PlayObject PlayCue
+	var parsed _PlayObject
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return err
+	}
+	*play = PlayCue(parsed)
+	return nil
+}
+
+func (typing *TypeStep) UnmarshalJSON(written []byte) error {
+	trimmed := bytes.TrimSpace(written)
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil {
+			return err
+		}
+		*typing = TypeStep{Text: text}
+		return nil
+	}
+	type _TypeObject TypeStep
+	var parsed _TypeObject
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return err
+	}
+	*typing = TypeStep(parsed)
+	return nil
 }

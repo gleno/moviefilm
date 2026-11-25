@@ -27,7 +27,8 @@ func (place _Place) stateAs(status string) State {
 		Status:   status,
 		Position: place.at,
 		Size:     place.show.loaded.Moviefilm.Size,
-		Screens:  place.show.screenStates(),
+		Scenes:   place.show.sceneStates(),
+		Anchors:  place.show.anchorInfos(),
 		Clips:    slices.Sorted(maps.Keys(place.show.clips)),
 	}
 }

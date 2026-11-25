@@ -1,8 +1,9 @@
-type Position = { screen: number; beat: number };
+type Position = { scene: number; sceneId?: string; beat: number; time: number };
 type Beat = { at: number; caption: string; actions: number };
-type Screen = { kind: string; name: string; length: number; beats: Beat[] };
-type State = { status: string; note?: string; problem?: string; position: Position; screens: Screen[]; clips?: string[] };
-type Played = { kind: string; state?: State; clip?: string; volume?: number; offset?: number; delay?: number; loop?: boolean; fade?: number; sounds?: Played[] };
+type Scene = { id: string; length: number; beats: Beat[] };
+type Anchor = { name: string; scene: number; at: number };
+type State = { status: string; note?: string; problem?: string; position: Position; scenes: Scene[]; anchors?: Anchor[]; clips?: string[] };
+type Played = { kind: string; track?: string; state?: State; clip?: string; volume?: number; offset?: number; delay?: number; loop?: boolean; fade?: number; sounds?: Played[] };
 type Started = { source: AudioBufferSourceNode; gain: GainNode };
 type Bed = { source: AudioBufferSourceNode; ending: GainNode };
 
@@ -13,9 +14,10 @@ function find<T extends HTMLElement>(id: string): T {
 const audio = new AudioContext();
 const buffers = new Map<string, Promise<AudioBuffer>>();
 const sounding = new Set<AudioBufferSourceNode>();
-let bed: Promise<Bed | null> = Promise.resolve(null);
+const tracks = new Map<string, Promise<Bed | null>>();
 let state: State | null = null;
 let drawnTimeline = "";
+let drawnAnchors = "";
 let shownBeat = "";
 
 function bufferOf(clip: string): Promise<AudioBuffer> {
@@ -51,26 +53,30 @@ async function startSource(played: Played, into: AudioNode = audio.destination):
 function hush() {
   for (const source of sounding) source.stop();
   sounding.clear();
-  bed = Promise.resolve(null);
+  tracks.clear();
 }
 
-async function startBed(played: Played): Promise<Bed | null> {
+async function startTrack(played: Played): Promise<Bed | null> {
   const ending = audio.createGain();
   ending.connect(audio.destination);
   const started = await startSource(played, ending);
   if (!started) return null;
   const volume = played.volume ?? 1;
+  const startAt = audio.currentTime + (played.delay ?? 0);
   if (played.fade) {
-    started.gain.gain.setValueAtTime(0, audio.currentTime);
-    started.gain.gain.linearRampToValueAtTime(volume, audio.currentTime + played.fade);
+    started.gain.gain.setValueAtTime(0, startAt);
+    started.gain.gain.linearRampToValueAtTime(volume, startAt + played.fade);
   }
   return { source: started.source, ending };
 }
 
-function endBed(played: Played) {
+function endTrack(played: Played) {
+  const trackName = played.track || "bed";
+  const running = tracks.get(trackName);
+  if (!running) return;
   const fadesFrom = audio.currentTime + (played.delay ?? 0);
   const silentAt = fadesFrom + (played.fade ?? 0);
-  void bed.then((ended) => {
+  void running.then((ended) => {
     if (!ended) return;
     const level = ended.ending.gain;
     const held = level.value;
@@ -91,11 +97,13 @@ function hear(played: Played) {
     case "sound":
       void startSource(played);
       break;
-    case "bed":
-      bed = startBed(played);
+    case "bed": {
+      const trackName = played.track || "bed";
+      tracks.set(trackName, startTrack(played));
       break;
+    }
     case "bedEnd":
-      endBed(played);
+      endTrack(played);
       break;
     case "hush":
       hush();
@@ -108,26 +116,39 @@ function clockOf(seconds: number): string {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, "0")}`;
 }
 
-function drawTimeline(screens: Screen[]) {
+function drawAnchors(anchors: Anchor[]) {
+  const box = find<HTMLDivElement>("anchors");
+  box.replaceChildren();
+  for (const anchor of anchors) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "anchor";
+    chip.textContent = `#${anchor.name} · ${clockOf(anchor.at)}`;
+    chip.addEventListener("click", () => void sendJson("/goto", { at: anchor.name }));
+    box.append(chip);
+  }
+}
+
+function drawTimeline(scenes: Scene[]) {
   const timeline = find<HTMLOListElement>("timeline");
   timeline.replaceChildren();
-  for (const [screenNumber, screen] of screens.entries()) {
+  for (const [sceneNumber, scene] of scenes.entries()) {
     const row = document.createElement("li");
     const name = document.createElement("div");
-    name.className = "screen-name";
-    name.textContent = `${screenNumber} · ${screen.kind === "template" ? screen.name : "browser"} · ${clockOf(screen.length)}`;
+    name.className = "scene-name";
+    name.textContent = `${sceneNumber} · ${scene.id || "scene"} · ${clockOf(scene.length)}`;
     const beats = document.createElement("div");
     beats.className = "beats";
-    for (const [beatNumber, beat] of screen.beats.entries()) {
+    for (const [beatNumber, beat] of scene.beats.entries()) {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "beat";
-      chip.dataset.at = `${screenNumber}.${beatNumber}`;
+      chip.dataset.at = `${sceneNumber}.${beatNumber}`;
       const time = document.createElement("small");
       time.textContent = clockOf(beat.at);
       chip.append(time, beat.caption || (beat.actions ? `${beat.actions} actions` : "silence"));
       chip.title = beat.caption;
-      chip.addEventListener("click", () => void send(`/goto?at=${screenNumber}.${beatNumber}`));
+      chip.addEventListener("click", () => void sendJson("/goto", { at: `${sceneNumber}.${beatNumber}` }));
       beats.append(chip);
     }
     row.append(name, beats);
@@ -147,12 +168,17 @@ function draw(next: State) {
   problem.textContent = next.problem ?? "";
   find<HTMLButtonElement>("play").textContent = next.status === "playing" ? "Pause" : "Play";
 
-  const timeline = JSON.stringify(next.screens);
+  const anchorsKey = JSON.stringify(next.anchors ?? []);
+  if (anchorsKey !== drawnAnchors) {
+    drawAnchors(next.anchors ?? []);
+    drawnAnchors = anchorsKey;
+  }
+  const timeline = JSON.stringify(next.scenes);
   if (timeline !== drawnTimeline) {
-    drawTimeline(next.screens);
+    drawTimeline(next.scenes);
     drawnTimeline = timeline;
   }
-  const current = `${next.position.screen}.${next.position.beat}`;
+  const current = `${next.position.scene}.${next.position.beat}`;
   for (const chip of document.querySelectorAll<HTMLElement>(".beat")) {
     if (chip.dataset.at === current) chip.dataset.current = "";
     else delete chip.dataset.current;
@@ -161,14 +187,14 @@ function draw(next: State) {
     shownBeat = current;
     document.querySelector<HTMLElement>(".beat[data-current]")?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
-  for (const [screenNumber, row] of Array.from(document.querySelectorAll<HTMLElement>("#timeline > li")).entries()) {
-    if (screenNumber === next.position.screen) row.dataset.current = "";
+  for (const [sceneNumber, row] of Array.from(document.querySelectorAll<HTMLElement>("#timeline > li")).entries()) {
+    if (sceneNumber === next.position.scene) row.dataset.current = "";
     else delete row.dataset.current;
   }
-  const beat = next.screens[next.position.screen]?.beats[next.position.beat];
+  const beat = next.scenes[next.position.scene]?.beats[next.position.beat];
   find<HTMLParagraphElement>("caption").textContent = beat?.caption ?? "";
-  find<HTMLOutputElement>("where").textContent = next.screens.length
-    ? `screen ${next.position.screen + 1} of ${next.screens.length} · beat ${next.position.beat + 1} of ${next.screens[next.position.screen]?.beats.length ?? 0}`
+  find<HTMLOutputElement>("where").textContent = next.scenes.length
+    ? `scene ${next.position.scene + 1} of ${next.scenes.length} · beat ${next.position.beat + 1} of ${next.scenes[next.position.scene]?.beats.length ?? 0}`
     : "";
 
   for (const clip of next.clips ?? []) void bufferOf(clip);
@@ -180,6 +206,14 @@ async function send(command: string) {
   await fetch(command, { method: "POST" });
 }
 
+async function sendJson(command: string, payload: unknown) {
+  await fetch(command, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 function togglePlay() {
   void audio.resume();
   void send(state?.status === "playing" ? "/pause" : "/play");
@@ -188,12 +222,12 @@ function togglePlay() {
 function step(by: number) {
   if (!state) return;
   const flat: string[] = [];
-  for (const [screenNumber, screen] of state.screens.entries()) {
-    for (const beatNumber of screen.beats.keys()) flat.push(`${screenNumber}.${beatNumber}`);
+  for (const [sceneNumber, scene] of state.scenes.entries()) {
+    for (const beatNumber of scene.beats.keys()) flat.push(`${sceneNumber}.${beatNumber}`);
   }
-  const here = flat.indexOf(`${state.position.screen}.${state.position.beat}`);
+  const here = flat.indexOf(`${state.position.scene}.${state.position.beat}`);
   const there = flat[Math.min(Math.max(here + by, 0), flat.length - 1)];
-  if (there) void send(`/goto?at=${there}`);
+  if (there) void sendJson("/goto", { at: there });
 }
 
 function pause(milliseconds: number): Promise<void> {
@@ -224,7 +258,7 @@ async function watchThePicture() {
 
 void watchThePicture();
 find<HTMLButtonElement>("play").addEventListener("click", togglePlay);
-find<HTMLButtonElement>("restart").addEventListener("click", () => void send("/goto?at=0.0"));
+find<HTMLButtonElement>("restart").addEventListener("click", () => void sendJson("/goto", { at: "start" }));
 find<HTMLButtonElement>("reload").addEventListener("click", () => void send("/reload"));
 document.addEventListener("keydown", (pressed) => {
   if (pressed.target instanceof HTMLButtonElement && pressed.key === " ") return;

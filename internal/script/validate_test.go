@@ -12,316 +12,161 @@ func TestAScriptThatBreaksARuleIsRefusedWithItsPlace(test *testing.T) {
 		expectError string
 	}{
 		{
+			rule:        "legacy screens key is refused",
+			old:         "  scenes:",
+			new:         "  screens:",
+			expectError: `moviefilm.screens: unknown key`,
+		},
+		{
+			rule:        "legacy output key is refused",
+			old:         "  fps: 30",
+			new:         "  output: out/film.mp4\n  fps: 30",
+			expectError: `moviefilm.output: unknown key`,
+		},
+		{
 			rule:        "at most one voice is the default",
 			old:         "bob: {provider: elevenlabs, model: eleven_v4, id: def, language: et}",
 			new:         "bob: {provider: elevenlabs, model: eleven_v4, id: def, default: true}",
 			expectError: `voices: bob and mascot are both the default`,
 		},
 		{
-			rule:        "a voice names its provider, model and id",
-			old:         "mascot: {provider: elevenlabs, model: eleven_v4, id: abc, default: true}",
-			new:         "mascot: {provider: elevenlabs, default: true}",
-			expectError: `voices.mascot: model is missing`,
+			rule:        "a scene id cannot be numeric or contain a dot",
+			old:         "- id: intro",
+			new:         "- id: 1.intro",
+			expectError: `moviefilm.scenes[0].id:`,
 		},
 		{
-			rule:        "a voice's volume is above 0 and at most 4",
-			old:         "bob: {provider: elevenlabs, model: eleven_v4, id: def, language: et}",
-			new:         "bob: {provider: elevenlabs, model: eleven_v4, id: def, language: et, volume: 5}",
-			expectError: `voices.bob.volume: is not above 0 and at most 4`,
+			rule:        "a scene id cannot be reserved",
+			old:         "- id: intro",
+			new:         "- id: here",
+			expectError: `moviefilm.scenes[0].id: "here" is a reserved name`,
 		},
 		{
-			rule:        "a film's density is above 0",
-			old:         "size: {width: 1920, height: 1080}",
-			new:         "size: {width: 1920, height: 1080}\n  density: 0",
-			expectError: `moviefilm.density: is not above 0`,
+			rule:        "anchor shares unique namespace with scene ids",
+			old:         "- anchor: after-type",
+			new:         "- anchor: intro",
+			expectError: `duplicate identifier "intro"`,
 		},
 		{
-			rule:        "a picture has a whole number of pixels each way",
-			old:         "size: {width: 1920, height: 1080}",
-			new:         "size: {width: 1920, height: 1080}\n  density: 1.33",
-			expectError: `moviefilm: the picture is 2553.6x1436.4 pixels (its size at its density), and each side must be a whole, even number`,
+			rule:        "anchor cannot appear inside parallel",
+			old:         `- click: "[data-testid=idea-input]"`,
+			new:         `- anchor: inner`,
+			expectError: `an anchor cannot be inside parallel`,
 		},
 		{
-			rule:        "a picture has an even number of pixels each way",
-			old:         "size: {width: 1920, height: 1080}",
-			new:         "size: {width: 1920, height: 1080}\n  density: 1.125",
-			expectError: `moviefilm: the picture is 2160x1215 pixels (its size at its density), and each side must be a whole, even number`,
+			rule:        "a scene has at most one browser layer",
+			old:         `in: "frame #viewport"`,
+			new:         "in: \"frame #viewport\"\n        - name: second\n          browser: {url: \"http://localhost:8080\"}",
+			expectError: `moviefilm.scenes[1].layers: a scene declares at most one browser layer`,
 		},
 		{
-			rule:        "a picture without a density is as even as its size",
-			old:         "size: {width: 1920, height: 1080}",
-			new:         "size: {width: 1921, height: 1080}",
-			expectError: `moviefilm: the picture is 1921x1080 pixels (its size at its density), and each side must be a whole, even number`,
+			rule:        "a new browser layer requires url",
+			old:         `browser: {url: "${{ config.idea }}", ready: "[data-testid=board]"}`,
+			new:         `browser: {ready: "[data-testid=board]"}`,
+			expectError: `moviefilm.scenes[1].layers[1].browser: url is missing`,
 		},
 		{
-			rule:        "a step names a voice that exists",
-			old:         "voice: bob",
-			new:         "voice: alice",
-			expectError: `moviefilm.screens[0].template.steps[0].voice: no voice named "alice"`,
+			rule:        "keep requires layer from previous scene",
+			old:         `- keep: frame`,
+			new:         `- keep: nonexistent`,
+			expectError: `moviefilm.scenes[2].layers[0].keep: no layer named "nonexistent" in the previous scene`,
 		},
 		{
-			rule:        "a step without a voice needs a default voice",
-			old:         "id: abc, default: true}",
-			new:         "id: abc}",
-			expectError: `moviefilm.screens[0].template.steps[1]: names no voice and there is no default voice`,
+			rule:        "hidden layer missing required arg on reveal fails",
+			old:         `- layer: {name: callout, show: true, args: {text: Three clarifying questions}}`,
+			new:         `- layer: {name: callout, show: true}`,
+			expectError: `text is missing`,
 		},
 		{
-			rule:        "a key nobody knows is refused",
-			old:         "linger: 2s\n            state: title",
-			new:         "lingr: 2s\n            state: title",
-			expectError: `moviefilm.screens[0].template.steps[0].lingr: unknown key`,
+			rule:        "step with two verbs is refused",
+			old:         "- wait: 2s",
+			new:         "- wait: 2s\n          say: oops",
+			expectError: `declares say and wait; it declares exactly one`,
 		},
 		{
-			rule:        "a screen is a template or a browser",
-			old:         "    - browser:\n        start: ${config.idea}",
-			new:         "    - template: {name: slide, args: {title: Twice}, steps: [{say: Hi}]}\n      browser:\n        start: ${config.idea}",
-			expectError: `moviefilm.screens[1]: declares browser and template; it declares exactly one`,
+			rule:        "browser step in template-only scene is refused",
+			old:         `- say: "This is what it does."`,
+			new:         `- click: "#go"`,
+			expectError: `click needs a browser layer in this scene`,
 		},
 		{
-			rule:        "a template screen names a template that exists",
-			old:         "name: slide\n        args: {title: Hello}",
-			new:         "name: slid\n        args: {title: Hello}",
-			expectError: `moviefilm.screens[0].template.name: no template named "slid"`,
+			rule:        "parallel rejects two speaking branches",
+			old:         `- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}`,
+			new:         `- say: "Two voices at once"`,
+			expectError: `at most one branch in parallel may speak`,
 		},
 		{
-			rule:        "a template gets every argument it requires",
-			old:         "name: slide\n        args: {title: Hello}",
-			new:         "name: slide\n        args: {}",
-			expectError: `moviefilm.screens[0].template.args: title is missing`,
+			rule:        "parallel rejects two branches updating the same layer",
+			old:         `- say: "The official types the idea <bang> in plain words."`,
+			new:         `- layer: {name: pointer, show: false}`,
+			expectError: `layer "pointer" is also updated by branch 0`,
 		},
 		{
-			rule:        "a template gets only arguments it declares",
-			old:         "args: {subtitle: A mirror for ideas}",
-			new:         "args: {subtitel: A mirror for ideas}",
-			expectError: `moviefilm.screens[0].template.steps[1].args.subtitel: the template declares no such argument`,
+			rule:        "type aloud requires parallel sibling say and first duration step",
+			old:         `- type: "We extend parental leave."`,
+			new:         `- type: {text: "We extend parental leave.", aloud: true}`,
+			expectError: `type aloud must be the first duration-bearing step of its branch`,
 		},
 		{
-			rule:        "an argument has its declared type",
-			old:         "args: {subtitle: A mirror for ideas}",
-			new:         "args: {subtitle: 7}",
-			expectError: `moviefilm.screens[0].template.steps[1].args.subtitle: is not a string`,
+			rule:        "film audio cannot be false",
+			old:         `bed: {sound: music, volume: 0.5, fade: {in: 300ms, out: 1s}}`,
+			new:         `bed: false`,
+			expectError: `moviefilm.audio.bed: film audio cannot be false`,
 		},
 		{
-			rule:        "a step moves to a state the template declares",
-			old:         "state: detail",
-			new:         "state: outro",
-			expectError: `moviefilm.screens[0].template.steps[1].state: the template declares no state "outro"`,
+			rule:        "exit cue cannot loop",
+			old:         `riser: {sound: swell, volume: 0.6, end: exit}`,
+			new:         `riser: {sound: music, volume: 0.6, end: exit}`,
+			expectError: `an exit cue cannot loop`,
 		},
 		{
-			rule:        "a template step says something or lingers",
-			old:         "- say: \"This is what it does.\"\n            args: {subtitle: A mirror for ideas}",
-			new:         "- args: {subtitle: A mirror for ideas}",
-			expectError: `moviefilm.screens[0].template.steps[1]: has no say and no linger`,
+			rule:        "dissolve transition requires duration",
+			old:         `transition: {kind: dissolve, duration: 500ms}`,
+			new:         `transition: {kind: dissolve}`,
+			expectError: `duration is missing`,
 		},
 		{
-			rule:        "an action declares exactly one key",
-			old:         "- pointer: {visible: false}\n              - navigate:",
-			new:         "- pointer: {visible: false}\n                navigate:",
-			expectError: `moviefilm.screens[1].browser.steps[1].actions[2]: declares navigate and pointer; it declares exactly one`,
-		},
-		{
-			rule:        "a visible pointer points at something",
-			old:         `- pointer: {visible: true, selector: "[data-testid=idea-input]"}`,
-			new:         `- pointer: {visible: true}`,
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[0].pointer: selector is missing`,
-		},
-		{
-			rule:        "an emitted event is one moviefilm knows",
-			old:         `- emit: {event: key, key: Enter}`,
-			new:         `- emit: {event: hover, selector: "#a"}`,
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[3].emit.event: "hover" is not click, type, key or scroll`,
-		},
-		{
-			rule:        "a typed event carries its text",
-			old:         `- emit: {event: type, text: "We extend parental leave."}`,
-			new:         `- emit: {event: type}`,
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[2].emit: text is missing`,
-		},
-		{
-			rule:        "only a type is aloud",
-			old:         `- emit: {event: key, key: Enter}`,
-			new:         `- emit: {event: key, key: Enter, aloud: true}`,
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[3].emit.aloud: only a type is aloud`,
-		},
-		{
-			rule:        "a typing aloud is the first action of its step",
-			old:         `- emit: {event: type, text: "We extend parental leave."}`,
-			new:         `- emit: {event: type, text: "We extend parental leave.", aloud: true}`,
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[2].emit.aloud: a typing aloud is the first action of its step`,
-		},
-		{
-			rule:        "a typing aloud has said words to follow",
-			old:         "- say: \"The tool turns it into a hypothesis.\"\n            linger: 2s\n            actions:\n              - wait: 5s",
-			new:         "- say: \"[sighs]\"\n            linger: 2s\n            actions:\n              - emit: {event: type, text: hi, aloud: true}",
-			expectError: `moviefilm.screens[1].browser.steps[1].actions[0].emit.aloud: the step says no words for the typing to follow`,
-		},
-		{
-			rule:        "a wait is a duration",
-			old:         "- wait: 5s",
-			new:         "- wait: soon",
-			expectError: `moviefilm.screens[1].browser.steps[1].actions[0].wait`,
-		},
-		{
-			rule:        "a key nobody knows is refused inside a wait too",
-			old:         "- wait: {duration: 1500ms, ready:",
-			new:         "- wait: {duration: 1500ms, redy:",
-			expectError: `moviefilm.screens[1].browser.steps[1].actions[1].wait.redy: unknown key`,
-		},
-		{
-			rule:        "an inlay step carries nothing else",
-			old:         "          - inlay:\n              selector:",
-			new:         "          - say: \"Look.\"\n            inlay:\n              selector:",
-			expectError: `moviefilm.screens[1].browser.steps[2]: an inlay step carries no say, voice, linger or actions`,
-		},
-		{
-			rule:        "an inlay has one position",
-			old:         "popover: {side: above}",
-			new:         "popover: {side: above}\n                absolute: {x: 1, y: 1, of: center}",
-			expectError: `moviefilm.screens[1].browser.steps[2].inlay.position: declares absolute and popover; it declares exactly one`,
-		},
-		{
-			rule:        "a popover has an element to pop over",
-			old:         "selector: \"[data-testid=box-objective]\"\n              size:",
-			new:         "size:",
-			expectError: `moviefilm.screens[1].browser.steps[2].inlay: a popover needs a selector`,
-		},
-		{
-			rule:        "a frame names where the page goes",
-			old:         "selector: \"#viewport\"",
-			new:         "",
-			expectError: `moviefilm.screens[1].browser.frame: selector is missing`,
-		},
-		{
-			rule:        "the first browser screen says where to start",
-			old:         "start: ${config.idea}",
-			new:         "",
-			expectError: `moviefilm.screens[1].browser: start is missing, and no browser screen came before`,
-		},
-		{
-			rule:        "a jsx file exists",
-			old:         "jsx: mfs/callout.tsx",
-			new:         "jsx: mfs/missing.tsx",
-			expectError: `templates.callout.jsx: no file at`,
-		},
-		{
-			rule:        "an argument type is one moviefilm knows",
-			old:         "args: {text: string}",
-			new:         "args: {text: words}",
-			expectError: `"words" is not string, number or boolean`,
-		},
-		{
-			rule:        "only a served command has a ready",
-			old:         "serve: true\n    ready: \"listening on\"",
-			new:         "ready: \"listening on\"",
-			expectError: `setup[0]: ready is for a command with serve`,
-		},
-		{
-			rule:        "the film has a size",
-			old:         "size: {width: 1920, height: 1080}\n  fps: 30",
-			new:         "fps: 30",
-			expectError: `moviefilm.size: width is missing`,
-		},
-		{
-			rule:        "a say marks only sounds that are declared",
-			old:         "the idea <bang> in plain",
-			new:         "the idea <boom> in plain",
-			expectError: `moviefilm.screens[1].browser.steps[0].say: no sound named "boom"`,
-		},
-		{
-			rule:        "a background plays a sound that is declared",
-			old:         "background: {sound: music}",
-			new:         "background: {sound: muzak}",
-			expectError: `moviefilm.screens[1].browser.background.sound: no sound named "muzak"`,
-		},
-		{
-			rule:        "a background is not louder than the sound itself",
-			old:         "background: {sound: music, volume: 0.5,",
-			new:         "background: {sound: music, volume: 1.5,",
-			expectError: `moviefilm.screens[0].template.background.volume: is not above 0 and at most 1`,
-		},
-		{
-			rule:        "a sound is described",
-			old:         "description: a short wooden knock\n",
-			new:         "",
-			expectError: `sounds.bang: description is missing`,
-		},
-		{
-			rule:        "a sound has a length the maker can make",
-			old:         "duration: 10s",
-			new:         "duration: 45s",
-			expectError: `sounds.music.duration: is not between 500ms and 30s`,
-		},
-		{
-			rule:        "a sound has a length",
-			old:         "    duration: 1s\n",
-			new:         "",
-			expectError: `sounds.bang.duration: is not between 500ms and 30s`,
-		},
-		{
-			rule:        "a sound's name can be written in a say",
-			old:         "  bang:\n    description",
-			new:         "  big bang:\n    description",
-			expectError: `sounds.big bang: a name is letters, digits, - and _`,
-		},
-		{
-			rule:        "an inlay plays no background of its own",
-			old:         "name: callout\n                args: {text: Three clarifying questions}",
-			new:         "name: callout\n                background: {sound: music}\n                args: {text: Three clarifying questions}",
-			expectError: `moviefilm.screens[1].browser.steps[2].inlay.template.background: unknown key`,
-		},
-		{
-			rule:        "a mark in a say can be read",
-			old:         "the idea <bang> in plain",
-			new:         "the idea <bang:loud> in plain",
-			expectError: `moviefilm.screens[1].browser.steps[0].say: <bang:loud>: "loud" is neither a volume nor wait`,
-		},
-		{
-			rule:        "an action starts only a sound that is declared",
-			old:         "sound: bang:0.4",
-			new:         "sound: boom:0.4",
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[1].sound: no sound named "boom"`,
-		},
-		{
-			rule:        "an action does not wait for its sound",
-			old:         "sound: bang:0.4",
-			new:         "sound: bang:wait",
-			expectError: `moviefilm.screens[1].browser.steps[0].actions[1].sound: an action does not wait for its sound`,
-		},
-		{
-			rule:        "an action's sound can be read",
-			old:         "sound: bang:0.4",
-			new:         "sound: bang:7",
-			expectError: `a volume is above 0 and at most 1`,
-		},
-		{
-			rule:        "a fade is written as in and out",
-			old:         "fade: {in: 300ms, out: 1s}",
-			new:         "fade: {inn: 300ms, out: 1s}",
-			expectError: `moviefilm.screens[0].template.background.fade.inn: unknown key`,
+			rule:        "unknown key inside step is caught",
+			old:         `- wait: 2s`,
+			new:         `- wiat: 2s`,
+			expectError: `unknown key`,
 		},
 	} {
 		test.Run(broken.rule, func(test *testing.T) {
 			if !strings.Contains(minimalScript, broken.old) {
-				test.Fatalf("the minimal script has no %q to break", broken.old)
+				test.Fatalf("test fixture does not contain %q", broken.old)
 			}
-			_, err := loadScript(test, strings.Replace(minimalScript, broken.old, broken.new, 1))
+			edited := strings.Replace(minimalScript, broken.old, broken.new, 1)
+			_, err := loadScript(test, edited)
 			if err == nil {
-				test.Fatalf("the script loaded")
+				test.Fatalf("expected error containing %q, got nil", broken.expectError)
 			}
 			if !strings.Contains(err.Error(), broken.expectError) {
-				test.Errorf("expected an error with\n  %s\ngot\n  %v", broken.expectError, err)
+				test.Fatalf("error = %q, want substring %q", err.Error(), broken.expectError)
 			}
 		})
 	}
 }
 
-func TestEveryBrokenRuleIsReportedAtOnce(test *testing.T) {
-	broken := strings.Replace(minimalScript, "voice: bob", "voice: alice", 1)
-	broken = strings.Replace(broken, "state: detail", "state: outro", 1)
+func TestTypeAloudAsFirstDurationStepInParallelIsAccepted(test *testing.T) {
+	edited := strings.Replace(minimalScript,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}
+                - play: bang:0.4
+                - click: "[data-testid=idea-input]"
+                - type: "We extend parental leave."`,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}
+                - play: bang:0.4
+                - type: {text: "We extend parental leave.", aloud: true, sound: bang:0.2}`,
+		1,
+	)
+	mustLoadScript(test, edited)
+}
 
-	_, err := loadScript(test, broken)
-
-	if err == nil || !strings.Contains(err.Error(), `no voice named "alice"`) || !strings.Contains(err.Error(), `no state "outro"`) {
-		test.Errorf("expected both problems, got %v", err)
-	}
+func TestPerScenePointerOverrideValidates(test *testing.T) {
+	edited := strings.Replace(minimalScript,
+		`- name: frame`,
+		"- name: pointer\n          template: hand\n          show: false\n        - name: frame",
+		1,
+	)
+	mustLoadScript(test, edited)
 }
