@@ -86,6 +86,7 @@ func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, trans
 		err := camera.film()
 		if err != nil {
 			fail(err)
+			_ = camera.stage.letPageClocksLive()
 		}
 		camera.filmed <- err
 	}()

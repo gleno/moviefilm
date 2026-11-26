@@ -40,6 +40,10 @@ func (hands _Hands) reachedStop() bool {
 	return hands.stopped != nil && *hands.stopped
 }
 
+func (hands _Hands) pastStop() bool {
+	return hands.reachedStop() || (hands.stopAt != nil && hands.clock.Now().After(*hands.stopAt))
+}
+
 func (stage *Stage) handsFor(ctx context.Context) _Hands {
 	return _Hands{ctx: ctx, stage: stage, script: ioc.GetProvided[script.Script](ctx), clock: clockOf(ctx)}
 }
@@ -52,19 +56,30 @@ func clockOf(ctx context.Context) film.PlayClock {
 }
 
 func (hands _Hands) UpdateLayer(update script.LayerUpdate, over time.Duration) error {
+	visible, err := hands.applyLayerStep(update, over)
+	if err != nil || !visible {
+		return err
+	}
+	if over > 0 {
+		return hands.Rest(over)
+	}
+	return nil
+}
+
+func (hands _Hands) applyLayerStep(update script.LayerUpdate, over time.Duration) (bool, error) {
 	state, err := hands.stage.applyLayerUpdate(update)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !state.visible {
 		_, err := hands.stage.call("hideLayer", state.name)
-		return fault.Coalesce(err, hands.stage.takePageError())
+		return false, fault.Coalesce(err, hands.stage.takePageError())
 	}
 	var containerBox any
 	if state.place != nil {
 		box, err := hands.resolvePlace(*state.place, state.name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		containerBox = box
 	}
@@ -75,31 +90,24 @@ func (hands _Hands) UpdateLayer(update script.LayerUpdate, over time.Duration) e
 	if state.at != "" {
 		targetBox, err := hands.findTargetBox(state.at, state.name)
 		if err != nil {
-			return err
+			return false, err
 		}
 		shown["at"] = targetBox
 	}
 	if over > 0 {
 		shown["over"] = over.Milliseconds()
 	}
-	if !state.mounted {
-		_, err = hands.stage.call("mountLayer", state.name, state.template, shown, containerBox, state.zIndex)
-		if err == nil {
-			hands.stage.markLayerMounted(state.name)
-		}
-	} else {
-		_, err = hands.stage.call("updateLayer", state.name, shown, containerBox)
+	_, err = hands.stage.call("mountLayer", state.name, state.template, shown, containerBox, state.zIndex)
+	if err == nil {
+		hands.stage.markLayerMounted(state.name)
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := hands.stage.takePageError(); err != nil {
-		return err
+		return false, err
 	}
-	if over > 0 {
-		return hands.Rest(over)
-	}
-	return nil
+	return true, nil
 }
 
 func (hands _Hands) resolvePlace(place script.Place, layerName string) (_Box, error) {
@@ -191,6 +199,9 @@ func (hands _Hands) Click(selector string) error {
 }
 
 func (hands _Hands) Type(keystrokes []script.Keystroke) error {
+	if hands.reachedStop() {
+		return nil
+	}
 	keyboard := hands.stage.page.Keyboard()
 	due := hands.clock.Now()
 	for _, keystroke := range keystrokes {
@@ -250,7 +261,7 @@ func (hands _Hands) Open(address string, ready *jaml.Expression) error {
 }
 
 func (hands _Hands) Rest(length time.Duration) error {
-	if length <= 0 {
+	if length <= 0 || hands.reachedStop() {
 		return nil
 	}
 	target := hands.clock.Now().Add(length)
@@ -261,10 +272,17 @@ func (hands _Hands) Rest(length time.Duration) error {
 	return hands.clock.SleepUntil(hands.ctx, target)
 }
 
-const readyPollTimeout = 250.0
+const (
+	readyPollTimeout     = 250.0
+	readyStopPollTimeout = 50.0
+)
 
 func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if ready == nil {
+		return nil
+	}
+	if hands.pastStop() {
+		hands.markStopped()
 		return nil
 	}
 	selector, isText, err := hands.script.ReadyText(hands.ctx, ready)
@@ -278,8 +296,16 @@ func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if err != nil {
 		return err
 	}
-	waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(readyPollTimeout)}
+	timeout := readyPollTimeout
+	if hands.stopAt != nil {
+		timeout = readyStopPollTimeout
+	}
+	waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(timeout)}
 	for {
+		if hands.pastStop() {
+			hands.markStopped()
+			return nil
+		}
 		if err := hands.ctx.Err(); err != nil {
 			return err
 		}
@@ -306,11 +332,35 @@ const readTextAndAddressAsTheyChange = `() => {
 }`
 
 func (hands _Hands) awaitReadyAnswer(ready *jaml.Expression) error {
+	if hands.pastStop() {
+		hands.markStopped()
+		return nil
+	}
 	app, err := hands.stage.requireApp()
 	if err != nil {
 		return err
 	}
+	var stopReached chan struct{}
+	if hands.stopAt != nil {
+		waitCtx, cancelWait := context.WithCancel(hands.ctx)
+		stopReached = make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if hands.clock.SleepUntil(waitCtx, *hands.stopAt) == nil {
+				close(stopReached)
+			}
+		}()
+		defer func() {
+			cancelWait()
+			<-done
+		}()
+	}
 	for {
+		if hands.pastStop() {
+			hands.markStopped()
+			return nil
+		}
 		read, err := app.Evaluate(readTextAndAddressAsTheyChange)
 		if isGoingToAnotherPage(err) {
 			if err := app.WaitForLoadState(); err != nil {
@@ -328,6 +378,9 @@ func (hands _Hands) awaitReadyAnswer(ready *jaml.Expression) error {
 		}
 		select {
 		case <-hands.stage.changed:
+		case <-stopReached:
+			hands.markStopped()
+			return nil
 		case <-hands.ctx.Done():
 			return hands.ctx.Err()
 		}

@@ -328,8 +328,10 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
   const layers = new Map<string, LayerRecord>();
 
   function renderRecord(record: LayerRecord) {
-    record.renderSeq += 1;
-    record.renderError = null;
+    if (record.renderError !== null) {
+      record.renderSeq += 1;
+      record.renderError = null;
+    }
     const child = createElement(record.component, record.shown);
     const wrapped = createElement(
       LayerBoundary,
@@ -390,15 +392,18 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     return afterPaint();
   }
 
-  function updateLayer(name: string, shown: Shown, box: Box | null | undefined): Promise<void> {
+  function updateLayer(name: string, shown: Shown, box: Box | null | undefined, zIndex?: number): Promise<void> {
     const record = layers.get(name);
     if (!record) return Promise.resolve();
+    const resolvedBox = box ?? null;
     record.shown = shown;
-    if (box != null) {
-      record.box = box;
-      record.fullStage = false;
-      placeElement(record.element, box);
+    record.box = resolvedBox;
+    record.fullStage = resolvedBox == null;
+    if (zIndex != null) {
+      record.zIndex = zIndex;
+      record.element.style.zIndex = String(zIndex);
     }
+    placeElement(record.element, resolvedBox);
     record.visible = true;
     record.element.hidden = false;
     renderRecord(record);

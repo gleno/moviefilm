@@ -1,15 +1,19 @@
 package stage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
 	"maps"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gleno/fault"
 	"github.com/gleno/ioc"
+	"github.com/gleno/jaml"
 
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
@@ -108,6 +112,7 @@ func (stage *Stage) Perform(ctx context.Context, scenePlay film.ScenePlay) iter.
 
 func (performance *_Performance) play() error {
 	scenePlay := performance.scenePlay
+	var remainingBranches []_RemainingBranch
 	if !scenePlay.FromLive {
 		if err := performance.setScene(); err != nil {
 			return err
@@ -124,18 +129,15 @@ func (performance *_Performance) play() error {
 			if scenePlay.From.Stretch < len(scenePlay.Stretches) {
 				stretch := scenePlay.Stretches[scenePlay.From.Stretch]
 				if scenePlay.From.Step < len(stretch.Steps) {
-					current := stretch.Steps[scenePlay.From.Step]
-					if current.Speaks && scenePlay.Captions.Burns() {
-						if _, err := performance.hands.stage.call("setCaption", scenePlay.Captions.Template, current.Caption); err != nil {
-							return err
-						}
-					}
-					if err := performance.runStepPlay(current, script.Hurried); err != nil {
+					var err error
+					remainingBranches, err = performance.seekCurrentStep(stretch.Steps[scenePlay.From.Step], scenePlay.FromOffset)
+					if err != nil {
 						return err
 					}
+				} else if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
+					return err
 				}
-			}
-			if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
+			} else if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
 				return err
 			}
 		}
@@ -150,9 +152,11 @@ func (performance *_Performance) play() error {
 	for index := scenePlay.From.Stretch; index <= endStretch && index < len(scenePlay.Stretches); index++ {
 		from := film.Position{Stretch: index}
 		var fromOffset time.Duration
+		var stretchRemaining []_RemainingBranch
 		if index == scenePlay.From.Stretch {
 			from.Step = scenePlay.From.Step
 			fromOffset = scenePlay.FromOffset
+			stretchRemaining = remainingBranches
 		}
 		var toStep *int
 		var toOffset time.Duration
@@ -163,7 +167,7 @@ func (performance *_Performance) play() error {
 				toOffset = *scenePlay.ToOffset
 			}
 		}
-		stopped, err := performance.playStretch(scenePlay.Stretches[index], from, fromOffset, toStep, toOffset)
+		stopped, err := performance.playStretch(scenePlay.Stretches[index], from, fromOffset, toStep, toOffset, stretchRemaining)
 		if err != nil {
 			return err
 		}
@@ -185,7 +189,7 @@ func (performance *_Performance) setScene() error {
 	scene := scenePlay.Scene
 	loaded := performance.hands.script
 
-	stage.clearConsoleErrors()
+	stage.clearErrors()
 	if _, err := stage.call("setCaption", scenePlay.Captions.Template, ""); err != nil {
 		return err
 	}
@@ -474,11 +478,214 @@ func (performance *_Performance) hurryThrough(stepPlays []film.StepPlay) error {
 	return nil
 }
 
-func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position, fromOffset time.Duration, toStep *int, toOffset time.Duration) (bool, error) {
+type _ScheduledAction struct {
+	at  time.Duration
+	run func() error
+}
+
+type _RemainingType struct {
+	after      time.Duration
+	keystrokes []script.Keystroke
+	sound      *script.SoundCue
+}
+
+type _RemainingBranch struct {
+	leadDelay time.Duration
+	leadReady *jaml.Expression
+	leadType  *_RemainingType
+	steps     []script.Step
+}
+
+func (performance *_Performance) seekCurrentStep(current film.StepPlay, fromOffset time.Duration) ([]_RemainingBranch, error) {
+	if current.Speaks && performance.scenePlay.Captions.Burns() {
+		if _, err := performance.hands.stage.call("setCaption", performance.scenePlay.Captions.Template, current.Caption); err != nil {
+			return nil, err
+		}
+	}
+	var preActions []_ScheduledAction
+	var remainingBranches []_RemainingBranch
+	if len(current.Branches) > 0 {
+		for _, branch := range current.Branches {
+			actions, remaining := performance.splitStepsAtOffset(branch.Steps, fromOffset, true)
+			preActions = append(preActions, actions...)
+			if remaining != nil {
+				remainingBranches = append(remainingBranches, *remaining)
+			}
+		}
+	} else {
+		actions, remaining := performance.splitStepsAtOffset([]script.Step{current.Step}, fromOffset, false)
+		preActions = append(preActions, actions...)
+		if remaining != nil {
+			remainingBranches = append(remainingBranches, *remaining)
+		}
+	}
+	slices.SortStableFunc(preActions, func(left _ScheduledAction, right _ScheduledAction) int {
+		return cmp.Compare(left.at, right.at)
+	})
+	var clockAt time.Duration
+	for _, action := range preActions {
+		if delta := action.at - clockAt; delta > 0 {
+			if err := performance.hands.stage.stepMainFrameClock(delta); err != nil {
+				return nil, err
+			}
+			clockAt = action.at
+		}
+		if err := action.run(); err != nil {
+			return nil, err
+		}
+	}
+	if delta := fromOffset - clockAt; delta > 0 {
+		if err := performance.hands.stage.stepMainFrameClock(delta); err != nil {
+			return nil, err
+		}
+	}
+	return remainingBranches, nil
+}
+
+func (performance *_Performance) splitStepsAtOffset(steps []script.Step, fromOffset time.Duration, inBranch bool) ([]_ScheduledAction, *_RemainingBranch) {
+	var actions []_ScheduledAction
+	var cursor time.Duration
+	for index, step := range steps {
+		switch {
+		case step.Anchor != nil:
+		case step.Wait != nil:
+			wait := step.ResolvedWait()
+			var duration time.Duration
+			var ready *jaml.Expression
+			if wait != nil {
+				duration = time.Duration(wait.Duration)
+				ready = wait.Ready
+			}
+			if cursor+duration <= fromOffset {
+				cursor += duration
+				if ready != nil {
+					readyExpr := ready
+					actions = append(actions, _ScheduledAction{
+						at: cursor,
+						run: func() error {
+							return performance.hands.AwaitReady(readyExpr)
+						},
+					})
+				}
+			} else {
+				return actions, &_RemainingBranch{
+					leadDelay: cursor + duration - fromOffset,
+					leadReady: ready,
+					steps:     steps[index+1:],
+				}
+			}
+		case step.Play != nil:
+			if inBranch && step.Play.Wait {
+				duration := time.Duration(performance.hands.script.Sounds[step.Play.Sound].Duration)
+				if cursor+duration <= fromOffset {
+					cursor += duration
+				} else {
+					return actions, &_RemainingBranch{
+						leadDelay: cursor + duration - fromOffset,
+						steps:     steps[index+1:],
+					}
+				}
+			}
+		case step.Layer != nil:
+			update := *step.Layer
+			over := time.Duration(update.Over)
+			actions = append(actions, _ScheduledAction{
+				at: cursor,
+				run: func() error {
+					_, err := performance.hands.applyLayerStep(update, over)
+					return err
+				},
+			})
+			if cursor+over <= fromOffset {
+				cursor += over
+			} else {
+				if index+1 < len(steps) {
+					return actions, &_RemainingBranch{
+						leadDelay: cursor + over - fromOffset,
+						steps:     steps[index+1:],
+					}
+				}
+				return actions, nil
+			}
+		case step.Type != nil:
+			typeText, ok := step.Act().(script.TypeText)
+			if !ok {
+				copied := step
+				actions = append(actions, _ScheduledAction{
+					at: cursor,
+					run: func() error {
+						return performance.runSingleStep(copied, script.Hurried, inBranch)
+					},
+				})
+				continue
+			}
+			keyAt := cursor + typeText.After
+			var before []script.Keystroke
+			var after []script.Keystroke
+			var afterStarts time.Duration
+			for _, keystroke := range typeText.Keystrokes {
+				if keyAt <= fromOffset {
+					before = append(before, script.Keystroke{Character: keystroke.Character})
+				} else {
+					if len(after) == 0 {
+						afterStarts = keyAt
+					}
+					after = append(after, keystroke)
+				}
+				keyAt += keystroke.Lasts
+			}
+			endAt := keyAt
+			if len(before) > 0 {
+				typed := before
+				actions = append(actions, _ScheduledAction{
+					at: min(cursor+typeText.After, fromOffset),
+					run: func() error {
+						return performance.hands.Type(typed)
+					},
+				})
+			}
+			if len(after) > 0 {
+				return actions, &_RemainingBranch{
+					leadType: &_RemainingType{
+						after:      afterStarts - fromOffset,
+						keystrokes: after,
+						sound:      step.Type.Sound,
+					},
+					steps: steps[index+1:],
+				}
+			}
+			if endAt > fromOffset {
+				if index+1 < len(steps) {
+					return actions, &_RemainingBranch{
+						leadDelay: endAt - fromOffset,
+						steps:     steps[index+1:],
+					}
+				}
+				return actions, nil
+			}
+			cursor = endAt
+		case step.Act() != nil:
+			copied := step
+			actions = append(actions, _ScheduledAction{
+				at: cursor,
+				run: func() error {
+					return performance.runSingleStep(copied, script.Hurried, inBranch)
+				},
+			})
+		}
+	}
+	return actions, nil
+}
+
+func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position, fromOffset time.Duration, toStep *int, toOffset time.Duration, remainingBranches []_RemainingBranch) (bool, error) {
 	clock := performance.hands.clock
 	var baseAt time.Duration
 	if from.Step < len(stretch.Steps) {
 		baseAt = stretch.Steps[from.Step].At + fromOffset
+	} else if len(stretch.Steps) == 0 {
+		baseAt = fromOffset
+	} else {
+		baseAt = stretch.Length + fromOffset
 	}
 	started := clock.Now().Add(-baseAt)
 	if err := performance.tell(film.Moment{Kind: film.StretchStarted, At: started, Position: from}); err != nil {
@@ -495,13 +702,26 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	if hasStop {
 		if *toStep < len(stretch.Steps) {
 			stopAt = stretch.Steps[*toStep].At + toOffset
+		} else if len(stretch.Steps) == 0 {
+			stopAt = toOffset
 		} else {
 			stopAt = stretch.Length + toOffset
 		}
 		stopDeadline := started.Add(stopAt)
-		previousStop := performance.hands.stopAt
+		var stretchStopped bool
+		previousStop, previousStopped := performance.hands.stopAt, performance.hands.stopped
 		performance.hands.stopAt = &stopDeadline
-		defer func() { performance.hands.stopAt = previousStop }()
+		performance.hands.stopped = &stretchStopped
+		defer func() {
+			performance.hands.stopAt = previousStop
+			performance.hands.stopped = previousStopped
+		}()
+	}
+
+	if len(remainingBranches) > 0 {
+		if err := performance.runRemainingBranches(remainingBranches); err != nil {
+			return false, err
+		}
 	}
 
 	startStep := from.Step
@@ -510,6 +730,9 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	}
 
 	for step := startStep; step < len(stretch.Steps); step++ {
+		if performance.hands.reachedStop() {
+			break
+		}
 		if hasStop {
 			if performance.scenePlay.IncludeAtStop {
 				if stretch.Steps[step].At > stopAt {
@@ -550,7 +773,11 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	if err := clock.SleepUntil(performance.hands.ctx, started.Add(stretch.Length)); err != nil {
 		return false, err
 	}
-	if err := performance.hands.Rest(stretch.Linger); err != nil {
+	linger := stretch.Linger
+	if baseAt > stretch.Length {
+		linger = max(stretch.Length+stretch.Linger-baseAt, 0)
+	}
+	if err := performance.hands.Rest(linger); err != nil {
 		return false, err
 	}
 	if err := performance.tell(film.Moment{Kind: film.StretchEnded, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: len(stretch.Steps)}}); err != nil {
@@ -575,24 +802,97 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 	if len(branches) == 0 {
 		return nil
 	}
-	if len(branches) == 1 {
+	runners := make([]func(child *_Performance) error, len(branches))
+	for index, branch := range branches {
+		currentBranch := branch
+		runners[index] = func(child *_Performance) error {
+			for _, step := range currentBranch.Steps {
+				if child.hands.reachedStop() {
+					break
+				}
+				if err := child.runSingleStep(step, pace, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	return performance.runConcurrentBranches(runners)
+}
+
+func (performance *_Performance) runRemainingBranches(branches []_RemainingBranch) error {
+	if len(branches) == 0 {
+		return nil
+	}
+	runners := make([]func(child *_Performance) error, len(branches))
+	for index, branch := range branches {
+		currentBranch := branch
+		runners[index] = func(child *_Performance) error {
+			if currentBranch.leadDelay > 0 {
+				if err := child.hands.Rest(currentBranch.leadDelay); err != nil {
+					return err
+				}
+			}
+			if !child.hands.reachedStop() && currentBranch.leadReady != nil {
+				if err := child.hands.AwaitReady(currentBranch.leadReady); err != nil {
+					return err
+				}
+			}
+			if !child.hands.reachedStop() && currentBranch.leadType != nil {
+				if currentBranch.leadType.sound != nil {
+					started := child.hands.clock.Now()
+					since := currentBranch.leadType.after
+					for _, keystroke := range currentBranch.leadType.keystrokes {
+						at := started.Add(since)
+						if child.hands.stopAt != nil && at.After(*child.hands.stopAt) {
+							break
+						}
+						sounded := film.Moment{Kind: film.ActionSounded, At: at, SoundCue: *currentBranch.leadType.sound}
+						if err := child.tell(sounded); err != nil {
+							return err
+						}
+						since += keystroke.Lasts
+					}
+				}
+				if err := child.hands.Rest(currentBranch.leadType.after); err != nil {
+					return err
+				}
+				if err := child.hands.Type(currentBranch.leadType.keystrokes); err != nil {
+					return err
+				}
+			}
+			for _, step := range currentBranch.steps {
+				if child.hands.reachedStop() {
+					break
+				}
+				if err := child.runSingleStep(step, script.InTime, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	return performance.runConcurrentBranches(runners)
+}
+
+func (performance *_Performance) runConcurrentBranches(runners []func(child *_Performance) error) error {
+	if len(runners) == 0 {
+		return nil
+	}
+	if len(runners) == 1 {
 		var branchStopped bool
 		childHands := performance.hands
 		childHands.stopped = &branchStopped
 		childPerformance := &_Performance{hands: childHands, scenePlay: performance.scenePlay, tell: performance.tell}
-		for _, step := range branches[0].Steps {
-			if childHands.reachedStop() {
-				break
-			}
-			if err := childPerformance.runSingleStep(step, pace, true); err != nil {
-				return err
-			}
+		err := runners[0](childPerformance)
+		if branchStopped {
+			performance.hands.markStopped()
 		}
-		return nil
+		return err
 	}
 	ctx, cancel := context.WithCancel(performance.hands.ctx)
 	defer cancel()
-	moments := make(chan film.Moment, max(len(branches)*4, 16))
+	moments := make(chan film.Moment, max(len(runners)*4, 16))
 	childTell := func(moment film.Moment) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -607,30 +907,28 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 	var waitGroup sync.WaitGroup
 	var lock sync.Mutex
 	var firstErr error
-	for _, branch := range branches {
+	var anyStopped atomic.Bool
+	for _, run := range runners {
 		waitGroup.Add(1)
-		go func(branch script.Branch) {
+		go func(run func(child *_Performance) error) {
 			defer waitGroup.Done()
 			var branchStopped bool
 			childHands := performance.hands
 			childHands.ctx = ctx
 			childHands.stopped = &branchStopped
 			childPerformance := &_Performance{hands: childHands, scenePlay: performance.scenePlay, tell: childTell}
-			for _, step := range branch.Steps {
-				if childHands.reachedStop() {
-					break
+			if err := run(childPerformance); err != nil {
+				lock.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
 				}
-				if err := childPerformance.runSingleStep(step, pace, true); err != nil {
-					lock.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancel()
-					}
-					lock.Unlock()
-					return
-				}
+				lock.Unlock()
 			}
-		}(branch)
+			if branchStopped {
+				anyStopped.Store(true)
+			}
+		}(run)
 	}
 	go func() {
 		waitGroup.Wait()
@@ -646,6 +944,9 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 			cancel()
 		}
 	}
+	if anyStopped.Load() {
+		performance.hands.markStopped()
+	}
 	if tellErr != nil {
 		return tellErr
 	}
@@ -653,12 +954,20 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 }
 
 func (performance *_Performance) runSingleStep(step script.Step, pace script.Pace, inBranch bool) error {
+	if pace == script.InTime && performance.hands.reachedStop() {
+		return nil
+	}
 	switch {
 	case step.Anchor != nil:
 		return nil
 	case step.Play != nil:
 		if pace == script.InTime {
-			sounded := film.Moment{Kind: film.ActionSounded, At: performance.hands.clock.Now(), SoundCue: step.Play.AsSoundCue()}
+			now := performance.hands.clock.Now()
+			if performance.hands.stopAt != nil && now.After(*performance.hands.stopAt) {
+				performance.hands.markStopped()
+				return nil
+			}
+			sounded := film.Moment{Kind: film.ActionSounded, At: now, SoundCue: step.Play.AsSoundCue()}
 			if err := performance.tell(sounded); err != nil {
 				return err
 			}
@@ -674,7 +983,11 @@ func (performance *_Performance) runSingleStep(step script.Step, pace script.Pac
 		if step.Type != nil && step.Type.Sound != nil && pace == script.InTime {
 			started := performance.hands.clock.Now()
 			for _, since := range act.SoundsAt() {
-				sounded := film.Moment{Kind: film.ActionSounded, At: started.Add(since), SoundCue: *step.Type.Sound}
+				at := started.Add(since)
+				if performance.hands.stopAt != nil && at.After(*performance.hands.stopAt) {
+					break
+				}
+				sounded := film.Moment{Kind: film.ActionSounded, At: at, SoundCue: *step.Type.Sound}
 				if err := performance.tell(sounded); err != nil {
 					return err
 				}

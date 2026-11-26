@@ -55,6 +55,7 @@ type Stage struct {
 	liveLayers       map[string]*_LayerState
 
 	lock          sync.Mutex
+	clockLock     sync.Mutex
 	closeOnce     sync.Once
 	closeErr      error
 	stopClose     func() bool
@@ -134,7 +135,7 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	stage.clearLayerState()
-	stage.clearConsoleErrors()
+	stage.clearErrors()
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: starting the templates")
 	}
@@ -156,7 +157,7 @@ func (stage *Stage) ReloadTemplates(ctx context.Context) ([]string, error) {
 	if err := checkTemplateExports(loaded); err != nil {
 		return nil, err
 	}
-	stage.clearConsoleErrors()
+	stage.clearErrors()
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: hot-reloading templates")
 	}
@@ -227,7 +228,7 @@ func (stage *Stage) openPageAt(density float64) error {
 		return err
 	}
 	stage.clearLayerState()
-	stage.clearConsoleErrors()
+	stage.clearErrors()
 	if stage.page, err = browser.NewPage(playwright.BrowserNewPageOptions{DeviceScaleFactor: playwright.Float(density)}); err != nil {
 		return fault.Wrap(err, "stage: opening the page")
 	}
@@ -242,11 +243,7 @@ func (stage *Stage) openPageAt(density float64) error {
 	stage.page.OnFrameNavigated(func(frame playwright.Frame) {
 		stage.noteChanged()
 		if stage.areClocksHeld() {
-			go func() {
-				if stage.areClocksHeld() {
-					_, _ = frame.Evaluate(holdPageClock)
-				}
-			}()
+			go stage.holdNavigatedFrame(frame)
 		}
 	})
 	return fault.Wrap(stage.page.ExposeBinding(changedName, func(*playwright.BindingSource, ...any) any {
@@ -380,10 +377,11 @@ func (stage *Stage) takeConsoleErrors() []string {
 	return consoleErrors
 }
 
-func (stage *Stage) clearConsoleErrors() {
+func (stage *Stage) clearErrors() {
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
 	stage.consoleErrors = nil
+	stage.pageErrors = nil
 }
 
 func (stage *Stage) takePageErrors() []string {

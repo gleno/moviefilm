@@ -241,7 +241,7 @@ func (stage *Stage) ResetApp() error {
 }
 
 func (stage *Stage) ShowAlone(shown Shown) error {
-	stage.clearConsoleErrors()
+	stage.clearErrors()
 	if _, err := stage.call("clearLayers", []string{}); err != nil {
 		return err
 	}

@@ -43,12 +43,23 @@ func (stage *Stage) startPageClocks() error {
 }
 
 func (stage *Stage) holdPageClocks() error {
+	stage.clockLock.Lock()
+	defer stage.clockLock.Unlock()
 	stage.setClocksHeld(true)
 	_, err := stage.inEveryFrame(nil, holdPageClock)
 	if err != nil {
 		stage.setClocksHeld(false)
 	}
 	return err
+}
+
+func (stage *Stage) holdNavigatedFrame(frame playwright.Frame) {
+	stage.clockLock.Lock()
+	defer stage.clockLock.Unlock()
+	if !stage.areClocksHeld() {
+		return
+	}
+	_, _ = frame.Evaluate(holdPageClock)
 }
 
 func (stage *Stage) stepPageClocks(by time.Duration, cut <-chan struct{}) (bool, error) {
@@ -69,6 +80,8 @@ func (stage *Stage) finishStageAnimations() error {
 }
 
 func (stage *Stage) letPageClocksLive() error {
+	stage.clockLock.Lock()
+	defer stage.clockLock.Unlock()
 	stage.setClocksHeld(false)
 	_, err := stage.inEveryFrame(nil, livePageClock)
 	return err
