@@ -15,8 +15,12 @@ func TestParsePointAcceptsAnchorsOffsetsDurationsAndClockTimes(test *testing.T) 
 		{"here", Point{Anchor: "here", HasAnchor: true}},
 		{"callout", Point{Anchor: "callout", HasAnchor: true}},
 		{"callout-end", Point{Anchor: "callout-end", HasAnchor: true}},
+		{"scene-0", Point{Anchor: "scene-0", HasAnchor: true}},
+		{"step-0", Point{Anchor: "step-0", HasAnchor: true}},
+		{"callout+0s", Point{Anchor: "callout", Offset: 0, HasAnchor: true}},
 		{"callout+300ms", Point{Anchor: "callout", Offset: 300 * time.Millisecond, HasAnchor: true}},
 		{"callout-end-200ms", Point{Anchor: "callout-end", Offset: -200 * time.Millisecond, HasAnchor: true}},
+		{"scene-0-500ms", Point{Anchor: "scene-0", Offset: -500 * time.Millisecond, HasAnchor: true}},
 		{"10s", Point{Offset: 10 * time.Second}},
 		{"5:12", Point{Offset: 5*time.Minute + 12*time.Second}},
 		{"0:05.5", Point{Offset: 5500 * time.Millisecond}},
@@ -79,6 +83,7 @@ func TestParsePointRejectsMalformedAndOverflowingClockTimes(test *testing.T) {
 		"2562047:47:17",
 		"153722868:00",
 		"99999999999999999999:00",
+		"callout+0",
 	} {
 		if point, err := ParsePoint(written); err == nil {
 			test.Errorf("ParsePoint(%q) = %+v, want error", written, point)

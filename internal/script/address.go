@@ -109,7 +109,7 @@ func ParseRange(written string) (Range, error) {
 }
 
 func parseUnsignedDuration(text string) (time.Duration, error) {
-	if text == "" || strings.HasPrefix(text, "+") || strings.HasPrefix(text, "-") {
+	if text == "" || text == "0" || strings.HasPrefix(text, "+") || strings.HasPrefix(text, "-") {
 		return 0, fault.Errorf("%q is not a positive duration", text)
 	}
 	duration, err := time.ParseDuration(text)

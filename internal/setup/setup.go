@@ -103,6 +103,7 @@ func runCommand(ctx context.Context, process *exec.Cmd, place string) error {
 	select {
 	case <-ended:
 		if waitErr != nil {
+			terminateProcessGroupWithSurvivors(process.Process.Pid, ended, endingGrace, &groupAliveAtExit)
 			return fault.Wrapf(waitErr, "%s: %s", place, output.read())
 		}
 		return nil

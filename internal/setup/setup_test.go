@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -504,4 +505,43 @@ func TestNonServedCommandTerminatesDescendantThatIgnoresSigtermOnCancel(test *te
 		_ = syscall.Kill(childPid, syscall.SIGKILL)
 		test.Fatalf("trapped descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
 	}
+}
+
+func TestFailedNonServedCommandTerminatesSurvivingDescendants(test *testing.T) {
+	test.Run("trapped sigterm descendant on non-zero exit", func(test *testing.T) {
+		started := start(test, `
+  - cmd: "(trap '' TERM; echo trapped > trapped; sleep 30) >/dev/null 2>&1 & echo $! > child; until [ -f trapped ]; do sleep 0.01; done; exit 1"
+`)
+		if started.err == nil {
+			test.Fatalf("Start error = nil, want non-zero exit error")
+		}
+		childPid, err := strconv.Atoi(strings.TrimSpace(started.read(test, "child")))
+		if err != nil {
+			test.Fatal(err)
+		}
+		if killErr := syscall.Kill(childPid, 0); !errors.Is(killErr, syscall.ESRCH) {
+			_ = syscall.Kill(childPid, syscall.SIGKILL)
+			test.Fatalf("trapped descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
+		}
+	})
+
+	test.Run("detached descendant holding stdout on wait delay", func(test *testing.T) {
+		started := start(test, `
+  - cmd: "sleep 30 & echo $! > child; exit 0"
+`)
+		if started.err == nil {
+			test.Fatalf("Start error = nil, want ErrWaitDelay")
+		}
+		if !errors.Is(started.err, exec.ErrWaitDelay) {
+			test.Fatalf("Start error = %v, want ErrWaitDelay", started.err)
+		}
+		childPid, err := strconv.Atoi(strings.TrimSpace(started.read(test, "child")))
+		if err != nil {
+			test.Fatal(err)
+		}
+		if killErr := syscall.Kill(childPid, 0); !errors.Is(killErr, syscall.ESRCH) {
+			_ = syscall.Kill(childPid, syscall.SIGKILL)
+			test.Fatalf("detached descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
+		}
+	})
 }

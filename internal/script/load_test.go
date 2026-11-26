@@ -443,3 +443,39 @@ func TestReadStepAcceptsAllDeclarationsWhenLayerNamesAreReusedAcrossScenesAndOve
 		}
 	}
 }
+
+func TestReadStepValidatesBuiltinPointerWithoutShortCircuitingScenePointerOverride(test *testing.T) {
+	noOverlayScript := strings.Replace(minimalScript,
+		"  overlays:\n    - name: pointer\n      template: hand\n      args: {size: 32}\n      show: false\n",
+		"",
+		1,
+	)
+	noOverlayScript = strings.Replace(noOverlayScript,
+		"        - name: main\n          template: slide",
+		"        - name: pointer\n          template: callout\n          args: {text: ScenePointer}\n        - name: main\n          template: slide",
+		1,
+	)
+	loaded := mustLoadScript(test, noOverlayScript)
+
+	for _, valid := range []string{
+		`{layer: {name: pointer, show: true, at: "app #go"}}`,
+		`{layer: {name: pointer, show: true, args: {text: "Point here"}}}`,
+	} {
+		step, err := loaded.ReadStep(test.Context(), valid)
+		if err != nil {
+			test.Errorf("ReadStep(%s) failed: %v", valid, err)
+		} else if step.Act() == nil {
+			test.Errorf("ReadStep(%s) returned nil Act", valid)
+		}
+	}
+
+	for _, invalid := range []string{
+		`{layer: {name: pointer, args: {unknown: "x"}}}`,
+		`{layer: {name: pointer, state: detail}}`,
+		`{layer: {name: pointer, args: {text: 42}}}`,
+	} {
+		if _, err := loaded.ReadStep(test.Context(), invalid); err == nil {
+			test.Errorf("ReadStep(%s) succeeded, want validation error", invalid)
+		}
+	}
+}

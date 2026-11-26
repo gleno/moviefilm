@@ -39,6 +39,7 @@ type _SceneLayer struct {
 	hasOverlay bool
 	in         string
 	place      *Place
+	at         string
 }
 
 type _SceneCheck struct {
@@ -277,6 +278,7 @@ func (check _Check) overlays(place _Place, overlays []Layer) map[string]_SceneLa
 				visible:    overlay.Visible(),
 				arguments:  maps.Clone(overlay.Arguments),
 				hasOverlay: true,
+				place:      overlay.Place,
 			}
 		}
 	}
@@ -400,6 +402,37 @@ func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, over
 			if targetLayer, _, ok := SplitTarget(resolvedLayers[index].place.Popover.Of); ok {
 				if _, exists := allLayers[targetLayer]; !exists {
 					layerPlace.key("place").key("popover").key("of").report("no layer named %q in this scene", targetLayer)
+				}
+			}
+		}
+		if hasResolved[index] && resolvedLayers[index].visible && resolvedLayers[index].at != "" {
+			if targetLayer, _, ok := SplitTarget(resolvedLayers[index].at); ok {
+				if _, exists := allLayers[targetLayer]; !exists {
+					layerPlace.key("at").report("no layer named %q in this scene", targetLayer)
+				}
+			}
+		}
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(overlays)) {
+		if _, shadowed := sceneLayers[name]; shadowed {
+			continue
+		}
+		overlay := overlays[name]
+		if !overlay.visible {
+			continue
+		}
+		if overlay.place != nil && overlay.place.Popover != nil {
+			if targetLayer, _, ok := SplitTarget(overlay.place.Popover.Of); ok {
+				if _, exists := allLayers[targetLayer]; !exists {
+					place.key("overlays").key(name).key("place").key("popover").key("of").report("no layer named %q in this scene", targetLayer)
+				}
+			}
+		}
+		if overlay.at != "" {
+			if targetLayer, _, ok := SplitTarget(overlay.at); ok {
+				if _, exists := allLayers[targetLayer]; !exists {
+					place.key("overlays").key(name).key("at").report("no layer named %q in this scene", targetLayer)
 				}
 			}
 		}
@@ -767,6 +800,7 @@ func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
 		} else if _, ok := scene.layers[atLayer]; !ok {
 			place.key("at").report("no layer named %q in this scene", atLayer)
 		}
+		target.at = update.At
 	}
 	if target.template != "" {
 		if template, ok := check.script.Templates[target.template]; ok {
@@ -793,11 +827,32 @@ func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
 				}
 			}
 		}
+	} else {
+		check.givenArguments(place.key("args"), Template{}, update.Arguments)
+		if update.State != "" {
+			place.key("state").report("the template declares no state %q", update.State)
+		}
 	}
 	if update.Show != nil {
 		target.visible = *update.Show
 		if *update.Show {
 			scene.revealed[update.Name] = true
+		}
+	}
+	if target.visible {
+		if update.At == "" && target.at != "" {
+			if atLayer, _, ok := SplitTarget(target.at); ok {
+				if _, ok := scene.layers[atLayer]; !ok {
+					place.key("at").report("no layer named %q in this scene", atLayer)
+				}
+			}
+		}
+		if target.hasOverlay && target.place != nil && target.place.Popover != nil {
+			if popoverLayer, _, ok := SplitTarget(target.place.Popover.Of); ok {
+				if _, ok := scene.layers[popoverLayer]; !ok {
+					place.key("place").key("popover").key("of").report("no layer named %q in this scene", popoverLayer)
+				}
+			}
 		}
 	}
 	scene.layers[update.Name] = target
@@ -838,12 +893,15 @@ func (check _Check) liveLayerUpdate(place _Place, scene *_SceneCheck, step *Step
 	for _, candidate := range templateCandidates {
 		var candidateProblems []string
 		candidatePlace := _Place{path: place.path, problems: &candidateProblems}
-		if candidate.template != "" {
-			if template, ok := check.script.Templates[candidate.template]; ok {
-				check.givenArguments(candidatePlace.key("args"), template, update.Arguments)
-				if update.State != "" && !slices.Contains(template.States, update.State) {
-					candidatePlace.key("state").report("the template declares no state %q", update.State)
-				}
+		if candidate.template == "" {
+			check.givenArguments(candidatePlace.key("args"), Template{}, update.Arguments)
+			if update.State != "" {
+				candidatePlace.key("state").report("the template declares no state %q", update.State)
+			}
+		} else if template, ok := check.script.Templates[candidate.template]; ok {
+			check.givenArguments(candidatePlace.key("args"), template, update.Arguments)
+			if update.State != "" && !slices.Contains(template.States, update.State) {
+				candidatePlace.key("state").report("the template declares no state %q", update.State)
 			}
 		}
 		if len(candidateProblems) == 0 {
@@ -906,6 +964,9 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 		}
 		branchUsages[index] = branchUsage
 		if branchUsage.speaks {
+			if len(branch.Steps) != 1 || branch.Steps[0].Say == nil {
+				branchPlace.report("a speaking branch in parallel must be a single say step")
+			}
 			speakingBranches++
 			combined.speaks = true
 			combined.says = append(combined.says, branchUsage.says...)

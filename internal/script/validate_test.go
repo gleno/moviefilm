@@ -415,10 +415,180 @@ func TestSceneIdsAndAnchorsRejectDurationOffsetSuffixes(test *testing.T) {
 		}
 	}
 
-	for _, allowed := range []string{"callout-end", "scene-1"} {
+	for _, allowed := range []string{"callout-end", "scene-0", "scene-1", "step-0"} {
 		sceneEdited := strings.Replace(minimalScript, "- id: intro", "- id: "+allowed, 1)
 		mustLoadScript(test, sceneEdited)
 		anchorEdited := strings.Replace(minimalScript, "- anchor: after-type", "- anchor: "+allowed, 1)
 		mustLoadScript(test, anchorEdited)
 	}
+}
+
+func TestBuiltinPointerRejectsArgumentsAndStates(test *testing.T) {
+	noOverlayScript := strings.Replace(minimalScript,
+		"  overlays:\n    - name: pointer\n      template: hand\n      args: {size: 32}\n      show: false\n",
+		"",
+		1,
+	)
+	mustLoadScript(test, noOverlayScript)
+
+	withArgs := strings.Replace(noOverlayScript,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}`,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]", args: {size: 32}}`,
+		1,
+	)
+	if _, err := loadScript(test, withArgs); err == nil || !strings.Contains(err.Error(), "no such argument") {
+		test.Fatalf("built-in pointer with args error = %v, want no such argument error", err)
+	}
+
+	withState := strings.Replace(noOverlayScript,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}`,
+		`- layer: {name: pointer, show: true, at: "app [data-testid=idea-input]", state: active}`,
+		1,
+	)
+	if _, err := loadScript(test, withState); err == nil || !strings.Contains(err.Error(), "declares no state") {
+		test.Fatalf("built-in pointer with state error = %v, want declares no state error", err)
+	}
+}
+
+func TestCrossSceneOverlayPopoverAndInheritedAtTargetsAreValidated(test *testing.T) {
+	test.Run("visible overlay popover missing target is rejected", func(test *testing.T) {
+		visibleOverlayPopover := strings.Replace(minimalScript,
+			"      show: false",
+			"      show: false\n    - name: tip\n      template: callout\n      args: {text: Tip}\n      place: {size: {width: 240, height: 80}, popover: {of: \"app [data-testid=box-objective]\", side: above}}",
+			1,
+		)
+		if _, err := loadScript(test, visibleOverlayPopover); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("visible overlay popover missing target error = %v, want missing app error", err)
+		}
+	})
+
+	test.Run("hidden overlay popover revealed in valid vs invalid scene", func(test *testing.T) {
+		hiddenOverlayPopover := strings.Replace(minimalScript,
+			"      show: false",
+			"      show: false\n    - name: tip\n      template: callout\n      args: {text: Tip}\n      show: false\n      place: {size: {width: 240, height: 80}, popover: {of: \"app [data-testid=box-objective]\", side: above}}",
+			1,
+		)
+		revealedInValidScene := strings.Replace(hiddenOverlayPopover,
+			`- wait: 2s
+        - anchor: callout-in`,
+			"- layer: {name: tip, show: true}\n        - wait: 2s\n        - anchor: callout-in",
+			1,
+		)
+		mustLoadScript(test, revealedInValidScene)
+
+		revealedInInvalidScene := strings.Replace(hiddenOverlayPopover,
+			`- wait: 2s`,
+			"- layer: {name: tip, show: true}\n        - wait: 2s",
+			1,
+		)
+		if _, err := loadScript(test, revealedInInvalidScene); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("hidden overlay popover revealed in invalid scene error = %v, want missing app error", err)
+		}
+
+		leftVisibleIntoSceneWithoutTarget := strings.Replace(revealedInValidScene,
+			"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+			"        - keep: frame\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+			1,
+		)
+		if _, err := loadScript(test, leftVisibleIntoSceneWithoutTarget); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("visible overlay popover carried into scene without target error = %v, want missing app error", err)
+		}
+	})
+
+	test.Run("kept layer inheriting missing at vs kept target or hidden layer", func(test *testing.T) {
+		withSceneAt := strings.Replace(minimalScript,
+			`- layer: {name: callout, show: true, args: {text: Three clarifying questions}}`,
+			`- layer: {name: callout, show: true, args: {text: Three clarifying questions}, at: "app [data-testid=box-objective]"}`,
+			1,
+		)
+		withSceneAt = strings.Replace(withSceneAt,
+			`place: {size: {width: 420, height: 160}, popover: {of: "app [data-testid=box-objective]", side: above}}`,
+			`place: {size: {width: 420, height: 160}, of: top left}`,
+			1,
+		)
+
+		missingTarget := strings.Replace(withSceneAt,
+			"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+			"        - keep: frame\n        - keep: callout\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+			1,
+		)
+		if _, err := loadScript(test, missingTarget); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("kept visible layer inheriting missing at error = %v, want missing app error", err)
+		}
+
+		keptTarget := strings.Replace(withSceneAt,
+			"        - keep: app\n          ready: \"[data-testid=done]\"",
+			"        - keep: app\n          ready: \"[data-testid=done]\"\n        - keep: callout",
+			1,
+		)
+		mustLoadScript(test, keptTarget)
+
+		keptHidden := strings.Replace(withSceneAt,
+			"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+			"        - keep: frame\n        - keep: callout\n          show: false\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+			1,
+		)
+		mustLoadScript(test, keptHidden)
+
+		keptHiddenRevealedWithoutAt := strings.Replace(keptHidden,
+			"- wait: 200ms",
+			"- layer: {name: callout, show: true}\n        - wait: 200ms",
+			1,
+		)
+		if _, err := loadScript(test, keptHiddenRevealedWithoutAt); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("kept hidden layer revealed with missing inherited at error = %v, want missing app error", err)
+		}
+
+		keptHiddenRevealedWithNewAt := strings.Replace(keptHidden,
+			"- wait: 200ms",
+			"- layer: {name: callout, show: true, at: \"frame #viewport\"}\n        - wait: 200ms",
+			1,
+		)
+		mustLoadScript(test, keptHiddenRevealedWithNewAt)
+	})
+
+	test.Run("visible overlay carrying at into scene without target vs hidden before scene ends", func(test *testing.T) {
+		noAppInContinued := strings.Replace(minimalScript,
+			"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+			"        - keep: frame\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+			1,
+		)
+		mustLoadScript(test, noAppInContinued)
+
+		leftVisiblePointer := strings.Replace(noAppInContinued,
+			"                - layer: {name: pointer, show: false}\n",
+			"",
+			1,
+		)
+		if _, err := loadScript(test, leftVisiblePointer); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+			test.Fatalf("visible overlay carrying at into scene without target error = %v, want missing app error", err)
+		}
+	})
+}
+
+func TestParallelRejectsMultiStepSpeakingBranches(test *testing.T) {
+	waitThenSay := strings.Replace(minimalScript,
+		`- say: "The official types the idea <bang> in plain words."`,
+		"- steps:\n                - wait: 1s\n                - say: \"Hi.\"",
+		1,
+	)
+	if _, err := loadScript(test, waitThenSay); err == nil || !strings.Contains(err.Error(), "single say step") {
+		test.Fatalf("wait then say in parallel error = %v, want single say step error", err)
+	}
+
+	twoSays := strings.Replace(minimalScript,
+		`- say: "The official types the idea <bang> in plain words."`,
+		"- steps:\n                - say: \"One.\"\n                - say: \"Two.\"",
+		1,
+	)
+	if _, err := loadScript(test, twoSays); err == nil || !strings.Contains(err.Error(), "single say step") {
+		test.Fatalf("two says in parallel error = %v, want single say step error", err)
+	}
+
+	singleSayInSteps := strings.Replace(minimalScript,
+		`- say: "The official types the idea <bang> in plain words."`,
+		"- steps:\n                - say: \"The official types the idea <bang> in plain words.\"",
+		1,
+	)
+	mustLoadScript(test, singleSayInSteps)
 }
