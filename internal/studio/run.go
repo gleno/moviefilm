@@ -91,20 +91,23 @@ func (snapshot _RunSnapshot) hasEnded() bool {
 
 func (snapshot _RunSnapshot) sounding() []Event {
 	playing := snapshot.playing
-	if playing == nil {
+	if playing == nil || snapshot.ended || snapshot.hasEnded() || snapshot.problem != "" {
 		return nil
 	}
+	stretchElapsed := max(snapshot.clock.Now().Sub(playing.started), 0)
+	scenePlay := snapshot.show.plannedScenes[playing.scene].ScenePlay
+	sceneElapsed := scenePlay.TotalLength() - scenePlay.LengthFrom(playing.stretch) + stretchElapsed
 	var sounding []Event
 	for _, track := range snapshot.show.plannedScenes[playing.scene].Tracks {
-		sounding = append(sounding, trackEventOf(snapshot.show, playing.scene, *track))
+		sounding = append(sounding, trackEventOf(snapshot.show, playing.scene, *track, sceneElapsed))
 	}
-	return append(sounding, snapshot.show.heardFrom(*playing, snapshot.clock.Now().Sub(playing.started))...)
+	return append(sounding, snapshot.show.heardFrom(*playing, stretchElapsed)...)
 }
 
-func (run *_Run) awaitStillness(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, longestWaitForStillness)
+func (run *_Run) awaitStillness(ctx context.Context) error {
+	waitCtx, cancel := context.WithTimeout(ctx, longestWaitForStillness)
 	defer cancel()
-	run.clock.awaitStillness(ctx, run.done)
+	return run.clock.awaitStillness(waitCtx, run.done)
 }
 
 func (run *_Run) leave() {
@@ -216,10 +219,14 @@ func (run *_Run) syncTracks(sceneIndex int) {
 			delete(run.activeTracks, name)
 		}
 	}
+	var elapsed time.Duration
+	if sceneIndex == run.startPoint.SceneIndex {
+		elapsed = run.show.plannedScenes[sceneIndex].ScenePlay.PlannedTimeAt(run.startPoint.Position) + run.startPoint.Offset
+	}
 	for _, track := range run.show.plannedScenes[sceneIndex].Tracks {
 		if run.activeTracks[track.Name] != track {
 			run.activeTracks[track.Name] = track
-			events = append(events, trackEventOf(run.show, sceneIndex, *track))
+			events = append(events, trackEventOf(run.show, sceneIndex, *track, elapsed))
 		}
 	}
 	run.situation.tellFor(run.generation, events...)
@@ -271,7 +278,7 @@ func eventOf(cue film.Cue) Event {
 	return Event{Clip: keyOf(cue.Clip), Volume: cue.Volume}
 }
 
-func trackEventOf(show *_Show, sceneIndex int, track film.Track) Event {
+func trackEventOf(show *_Show, sceneIndex int, track film.Track, elapsed time.Duration) Event {
 	event := eventOf(track.Cue)
 	event.Kind = bedEvent
 	event.Track = track.Name
@@ -286,10 +293,11 @@ func trackEventOf(show *_Show, sceneIndex int, track film.Track) Event {
 				break
 			}
 		}
-		if spanLength > clipDuration {
-			event.Delay = (spanLength - clipDuration).Seconds()
-		} else if clipDuration > spanLength {
-			event.Offset = (clipDuration - spanLength).Seconds()
+		remaining := max(spanLength-max(elapsed, 0), 0)
+		if remaining > clipDuration {
+			event.Delay = (remaining - clipDuration).Seconds()
+		} else if clipDuration > remaining {
+			event.Offset = (clipDuration - remaining).Seconds()
 		}
 	}
 	return event

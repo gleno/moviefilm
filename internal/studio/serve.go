@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/base64"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,8 @@ import (
 	"github.com/gleno/moviefilm/internal/stage"
 )
 
+const maxRequestBodyBytes = 1 << 20
+
 //go:embed page/preview.html
 var previewPage string
 
@@ -26,7 +29,7 @@ const Help = `moviefilm studio: live preview and warm control server.
 Edited .tsx templates hot-swap without reloading the browser iframe.
 
   GET  /health
-       lock-free liveness check returning {"ok": true, "status": "..."}
+       lock-free liveness check returning {"ok": true, "status": "...", "voices": "..."}
   GET  /state
        status, position, scenes, anchors, visible layer health, diagnostics, console
   POST /goto       {"at": "<point>", "play": false}
@@ -68,40 +71,51 @@ func (studio *Studio) Handler() (http.Handler, error) {
 		writeJson(response, struct {
 			Ok     bool   `json:"ok"`
 			Status string `json:"status"`
+			Voices string `json:"voices,omitzero"`
 		}{
 			Ok:     true,
 			Status: studio.State().Status,
+			Voices: studio.voices(),
 		})
 	})
 	serveMux.HandleFunc("GET /frame", studio.serveFrame)
 	serveMux.HandleFunc("GET /events", studio.serveEvents)
 	serveMux.HandleFunc("GET /clip/{key}", studio.serveClip)
-	serveMux.HandleFunc("GET /state", studio.answerState(func(request *http.Request) error {
+	serveMux.HandleFunc("GET /state", studio.answerState(func(_ http.ResponseWriter, request *http.Request) error {
 		status := studio.State().Status
-		if status != loadingStatus && status != filmingStatus {
+		if status != loadingStatus && status != filmingStatus && status != playingStatus {
 			studio.Settle(request.Context())
 		}
 		return nil
 	}))
-	serveMux.HandleFunc("POST /play", studio.answerState(func(*http.Request) error { return studio.Play() }))
-	serveMux.HandleFunc("POST /pause", studio.answerState(func(*http.Request) error {
+	serveMux.HandleFunc("POST /play", studio.answerState(func(http.ResponseWriter, *http.Request) error { return studio.Play() }))
+	serveMux.HandleFunc("POST /pause", studio.answerState(func(http.ResponseWriter, *http.Request) error {
 		studio.Pause()
 		return nil
 	}))
-	serveMux.HandleFunc("POST /reload", studio.answerState(func(*http.Request) error {
+	serveMux.HandleFunc("POST /reload", studio.answerState(func(http.ResponseWriter, *http.Request) error {
 		studio.Reload()
 		return nil
 	}))
-	serveMux.HandleFunc("POST /goto", studio.answerState(func(request *http.Request) error {
+	serveMux.HandleFunc("POST /goto", studio.answerState(func(response http.ResponseWriter, request *http.Request) error {
 		var body struct {
 			At   string `json:"at"`
 			Play bool   `json:"play"`
 		}
-		if err := readOptionalJson(request, &body); err != nil {
+		if isFormEncoded(request) {
+			request.Body = http.MaxBytesReader(response, request.Body, maxRequestBodyBytes)
+		} else if err := readOptionalJson(response, request, &body); err != nil {
 			return err
 		}
 		if body.At == "" {
 			body.At = request.FormValue("at")
+		}
+		if rawPlay := strings.TrimSpace(request.FormValue("play")); rawPlay != "" {
+			parsed, err := strconv.ParseBool(rawPlay)
+			if err != nil {
+				return fault.Wrapf(err, "invalid play %q", rawPlay)
+			}
+			body.Play = parsed
 		}
 		if body.At == "" {
 			return fault.Errorf("missing at")
@@ -109,43 +123,50 @@ func (studio *Studio) Handler() (http.Handler, error) {
 		return studio.Goto(request.Context(), body.At, body.Play)
 	}))
 	serveMux.HandleFunc("POST /shot", studio.serveShot)
-	serveMux.HandleFunc("POST /film", answerJson(func(request *http.Request) (any, error) {
+	serveMux.HandleFunc("POST /film", answerJson(func(response http.ResponseWriter, request *http.Request) (any, error) {
 		var body FilmRequest
-		if err := readOptionalJson(request, &body); err != nil {
+		if err := readOptionalJson(response, request, &body); err != nil {
 			return nil, err
 		}
 		return studio.Film(request.Context(), body)
 	}))
-	serveMux.HandleFunc("POST /assemble", answerJson(func(request *http.Request) (any, error) {
+	serveMux.HandleFunc("POST /assemble", answerJson(func(response http.ResponseWriter, request *http.Request) (any, error) {
 		var body struct {
 			Output string `json:"output"`
 		}
-		if err := readOptionalJson(request, &body); err != nil {
+		if err := readOptionalJson(response, request, &body); err != nil {
 			return nil, err
 		}
 		return studio.Assemble(request.Context(), body.Output)
 	}))
-	serveMux.HandleFunc("POST /inspect", answerJson(func(request *http.Request) (any, error) {
+	serveMux.HandleFunc("POST /inspect", answerJson(func(response http.ResponseWriter, request *http.Request) (any, error) {
 		var body struct {
 			In       string `json:"in"`
 			Selector string `json:"selector"`
 			Js       string `json:"js"`
 		}
-		if err := readOptionalJson(request, &body); err != nil {
+		if err := readOptionalJson(response, request, &body); err != nil {
 			return nil, err
 		}
-		side := stage.OnStage
-		if body.In == string(stage.InApp) {
+		var side stage.Side
+		switch body.In {
+		case "", string(stage.OnStage):
+			side = stage.OnStage
+		case string(stage.InApp):
 			side = stage.InApp
+		default:
+			return nil, fault.Errorf("invalid in %q: expected %q or %q", body.In, stage.OnStage, stage.InApp)
 		}
 		return studio.Inspect(request.Context(), Question{Side: side, Selector: body.Selector, Expression: body.Js})
 	}))
-	serveMux.HandleFunc("POST /act", studio.answerState(func(request *http.Request) error {
+	serveMux.HandleFunc("POST /act", studio.answerState(func(response http.ResponseWriter, request *http.Request) error {
 		var body struct {
 			Do   string `json:"do"`
 			Step any    `json:"step"`
 		}
-		if err := readOptionalJson(request, &body); err != nil {
+		if isFormEncoded(request) {
+			request.Body = http.MaxBytesReader(response, request.Body, maxRequestBodyBytes)
+		} else if err := readOptionalJson(response, request, &body); err != nil {
 			return err
 		}
 		written := body.Do
@@ -169,7 +190,7 @@ func (studio *Studio) Handler() (http.Handler, error) {
 
 func (studio *Studio) serveShot(response http.ResponseWriter, request *http.Request) {
 	var body ShotRequest
-	if err := readOptionalJson(request, &body); err != nil {
+	if err := readOptionalJson(response, request, &body); err != nil {
 		refuse(response, err)
 		return
 	}
@@ -194,11 +215,17 @@ func (studio *Studio) serveShot(response http.ResponseWriter, request *http.Requ
 	response.Write(result.Jpeg)
 }
 
-func readOptionalJson(request *http.Request, into any) error {
+func isFormEncoded(request *http.Request) bool {
+	contentType := strings.ToLower(strings.TrimSpace(request.Header.Get("Content-Type")))
+	return strings.HasPrefix(contentType, "application/x-www-form-urlencoded")
+}
+
+func readOptionalJson(response http.ResponseWriter, request *http.Request, into any) error {
 	if request.Body == nil {
 		return nil
 	}
-	raw, err := io.ReadAll(request.Body)
+	limited := http.MaxBytesReader(response, request.Body, maxRequestBodyBytes)
+	raw, err := io.ReadAll(limited)
 	if err != nil {
 		return fault.Wrap(err, "reading request body")
 	}
@@ -212,6 +239,11 @@ func readOptionalJson(request *http.Request, into any) error {
 }
 
 func refuse(response http.ResponseWriter, err error) {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(response, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	}
 	http.Error(response, err.Error(), http.StatusUnprocessableEntity)
 }
 
@@ -225,14 +257,14 @@ func writeJson(response http.ResponseWriter, answer any) {
 	response.Write(append(written, '\n'))
 }
 
-func (studio *Studio) answerState(act func(*http.Request) error) http.HandlerFunc {
+func (studio *Studio) answerState(act func(http.ResponseWriter, *http.Request) error) http.HandlerFunc {
 	return func(response http.ResponseWriter, request *http.Request) {
-		if err := act(request); err != nil {
+		if err := act(response, request); err != nil {
 			refuse(response, err)
 			return
 		}
 		state := studio.State()
-		if state.Status != loadingStatus && state.Status != brokenStatus && state.Status != filmingStatus {
+		if state.Status != loadingStatus && state.Status != brokenStatus && state.Status != filmingStatus && state.Status != playingStatus {
 			state.Console = studio.Console()
 			if report, err := studio.Audit(request.Context()); err == nil {
 				state.Layers = report.Layers
@@ -243,9 +275,9 @@ func (studio *Studio) answerState(act func(*http.Request) error) http.HandlerFun
 	}
 }
 
-func answerJson(ask func(*http.Request) (any, error)) http.HandlerFunc {
+func answerJson(ask func(http.ResponseWriter, *http.Request) (any, error)) http.HandlerFunc {
 	return func(response http.ResponseWriter, request *http.Request) {
-		answer, err := ask(request)
+		answer, err := ask(response, request)
 		if err != nil {
 			refuse(response, err)
 			return
@@ -267,9 +299,20 @@ func (studio *Studio) serveClip(response http.ResponseWriter, request *http.Requ
 }
 
 func (studio *Studio) serveFrame(response http.ResponseWriter, request *http.Request) {
-	seen, _ := strconv.Atoi(request.FormValue("after"))
+	seen := 0
+	if rawAfter := request.FormValue("after"); rawAfter != "" {
+		parsed, err := strconv.Atoi(rawAfter)
+		if err != nil || parsed < 0 {
+			http.Error(response, fmt.Sprintf("invalid after %q", rawAfter), http.StatusBadRequest)
+			return
+		}
+		seen = parsed
+	}
 	frame, err := studio.situation.audience.frameAfter(request.Context(), seen)
 	if err != nil {
+		if errors.Is(err, errStudioClosed) {
+			http.Error(response, err.Error(), http.StatusServiceUnavailable)
+		}
 		return
 	}
 	response.Header().Set("Content-Type", "image/jpeg")
@@ -288,18 +331,25 @@ func (studio *Studio) serveEvents(response http.ResponseWriter, request *http.Re
 			if !isOpen {
 				return
 			}
-			writeEvent(response, event)
+			if err := writeEvent(response, event); err != nil {
+				return
+			}
 		case <-request.Context().Done():
 			return
 		}
 	}
 }
 
-func writeEvent(response http.ResponseWriter, event Event) {
+func writeEvent(response http.ResponseWriter, event Event) error {
 	written, err := json.Marshal(event)
 	if err != nil {
-		return
+		return nil
 	}
-	fmt.Fprintf(response, "data: %s\n\n", written)
-	http.NewResponseController(response).Flush()
+	if _, err := fmt.Fprintf(response, "data: %s\n\n", written); err != nil {
+		return err
+	}
+	if err := http.NewResponseController(response).Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return nil
 }

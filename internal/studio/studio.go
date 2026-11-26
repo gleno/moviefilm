@@ -28,6 +28,7 @@ const (
 type Opening struct {
 	ScriptPath string
 	OutputPath string
+	Voices     string
 	Provide    func(ctx context.Context, loaded script.Script) context.Context
 }
 
@@ -95,7 +96,7 @@ func act(session *_Session, command func(*_Session)) {
 }
 
 func (studio *Studio) Settle(ctx context.Context) {
-	act(studio.session, func(session *_Session) { session.awaitStillness(ctx) })
+	act(studio.session, func(session *_Session) { _ = session.awaitStillness(ctx) })
 }
 
 func (studio *Studio) Reload() { act(studio.session, (*_Session).reload) }
@@ -139,7 +140,9 @@ type Question struct {
 
 func (studio *Studio) Inspect(ctx context.Context, question Question) (any, error) {
 	return take(studio.session, func(session *_Session) (any, error) {
-		session.awaitStillness(ctx)
+		if err := session.awaitStillness(ctx); err != nil {
+			return nil, err
+		}
 		if question.Expression != "" {
 			result, err := session.stage.Evaluate(question.Side, question.Expression)
 			if err != nil {
@@ -153,9 +156,18 @@ func (studio *Studio) Inspect(ctx context.Context, question Question) (any, erro
 
 func (studio *Studio) Audit(ctx context.Context) (stage.AuditReport, error) {
 	return take(studio.session, func(session *_Session) (stage.AuditReport, error) {
-		session.awaitStillness(ctx)
+		if err := session.awaitStillness(ctx); err != nil {
+			return stage.AuditReport{}, err
+		}
 		return session.stage.Audit()
 	})
+}
+
+func (studio *Studio) voices() string {
+	if studio.session == nil {
+		return ""
+	}
+	return studio.session.opening.Voices
 }
 
 func (studio *Studio) Console() []string {

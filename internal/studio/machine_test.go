@@ -3,7 +3,9 @@ package studio
 import (
 	"context"
 	"errors"
+	"math"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
+	"github.com/gleno/moviefilm/internal/sound"
 )
 
 type _ObservedPhase struct {
@@ -414,5 +418,358 @@ func TestWatcherAwaitChangeExitsWhenClosedAndDrainsErrors(test *testing.T) {
 		}
 	case <-time.After(time.Second):
 		test.Fatal("awaitChangeThenQuiet hung when Events closed during quiet wait")
+	}
+}
+
+func TestSituationListenNeverMissesConcurrentTransitions(test *testing.T) {
+	situation := newSituation()
+	show := &_Show{}
+	const totalTransitions = 120
+	const listenerCount = 24
+
+	var group sync.WaitGroup
+	start := make(chan struct{})
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		<-start
+		for step := 1; step <= totalTransitions; step++ {
+			situation.enter(_Showing{_Place: _Place{show: show, at: Position{Scene: step}}})
+		}
+	}()
+
+	for index := range listenerCount {
+		group.Add(1)
+		go func(slot int) {
+			defer group.Done()
+			<-start
+			ctx, cancel := context.WithCancel(test.Context())
+			defer cancel()
+			channel := situation.listen(ctx)
+			first := <-channel
+			if first.Kind != stateEvent || first.State == nil {
+				test.Errorf("listener %d expected initial state event, got %+v", slot, first)
+				return
+			}
+			lastScene := first.State.Position.Scene
+			deadline := time.After(3 * time.Second)
+			for lastScene < totalTransitions {
+				select {
+				case event, isOpen := <-channel:
+					if !isOpen {
+						test.Errorf("listener %d closed at scene %d before %d", slot, lastScene, totalTransitions)
+						return
+					}
+					if event.Kind != stateEvent || event.State == nil {
+						continue
+					}
+					nextScene := event.State.Position.Scene
+					if nextScene != lastScene+1 {
+						test.Errorf("listener %d missed transition: jumped from %d to %d", slot, lastScene, nextScene)
+						return
+					}
+					lastScene = nextScene
+				case <-deadline:
+					test.Errorf("listener %d stalled at scene %d before reaching %d", slot, lastScene, totalTransitions)
+					return
+				}
+			}
+		}(index)
+	}
+
+	close(start)
+	group.Wait()
+	situation.close()
+}
+
+func TestSessionReloadRecoversAfterSetupCrashAndCleansUpSetupWatch(test *testing.T) {
+	root, cancelRoot := context.WithCancel(test.Context())
+	defer cancelRoot()
+	showRoot, cancelShows := context.WithCancelCause(root)
+
+	stopSetupCalled := 0
+	stopWatchCalled := 0
+	situation := newSituation()
+	session := &_Session{
+		opening:      Opening{ScriptPath: filepath.Join(test.TempDir(), "missing.jaml")},
+		root:         root,
+		showRoot:     showRoot,
+		cancelShows:  cancelShows,
+		clock:        newPausedClock(),
+		situation:    situation,
+		filmedScenes: map[int]film.FilmedScene{},
+		stopSetup: func() {
+			stopSetupCalled++
+		},
+		stopSetupWatch: func() bool {
+			stopWatchCalled++
+			return true
+		},
+	}
+
+	cancelShows(errors.New("served app crashed"))
+	if session.showRoot.Err() == nil {
+		test.Fatal("expected showRoot to be cancelled before reload")
+	}
+
+	session.reload()
+
+	if stopWatchCalled != 1 {
+		test.Errorf("expected stopSetupWatch called once on crash recovery reload, got %d", stopWatchCalled)
+	}
+	if stopSetupCalled != 1 {
+		test.Errorf("expected stopSetup called once on crash recovery reload, got %d", stopSetupCalled)
+	}
+	if session.stopSetup != nil || session.stopSetupWatch != nil {
+		test.Errorf("expected stopSetup and stopSetupWatch to be cleared after crash recovery")
+	}
+	if session.showRoot == nil || session.showRoot.Err() != nil {
+		test.Fatalf("expected fresh uncancelled showRoot after reload, got err=%v", session.showRoot.Err())
+	}
+
+	var closeOrder []string
+	session.stopSetupWatch = func() bool {
+		closeOrder = append(closeOrder, "watch")
+		return true
+	}
+	session.stopSetup = func() {
+		closeOrder = append(closeOrder, "setup")
+	}
+	session.clearSetup()
+	if len(closeOrder) != 2 || closeOrder[0] != "watch" || closeOrder[1] != "setup" {
+		test.Fatalf("expected clearSetup to stop watch before setup, got %v", closeOrder)
+	}
+}
+
+func TestRunTrackEventOfAndSoundingScheduleEndExitAgainstRemainingSceneTime(test *testing.T) {
+	clip := sound.Clip{Audio: []byte("sting-audio"), Format: "wav"}
+	exitTrack := &film.Track{
+		Name:      "exit_sting",
+		SoundName: "sting",
+		Cue:       film.Cue{Clip: clip, Volume: 0.8},
+		End:       script.EndExit,
+	}
+	show := &_Show{
+		loaded: script.Script{
+			Sounds: map[string]script.Sound{
+				"sting": {Duration: script.Duration(time.Second)},
+			},
+		},
+		plannedScenes: []film.PlannedScene{
+			{
+				SceneIndex: 0,
+				ScenePlay: film.ScenePlay{
+					Stretches: []film.Stretch{
+						{Length: 2 * time.Second, Steps: []film.StepPlay{{At: 0}}},
+						{Length: 3 * time.Second, Steps: []film.StepPlay{{At: 0}, {At: 500 * time.Millisecond}}},
+					},
+				},
+				Tracks: []*film.Track{exitTrack},
+			},
+		},
+		beats: [][]film.Position{{{}}},
+	}
+
+	atStart := trackEventOf(show, 0, *exitTrack, 0)
+	if math.Abs(atStart.Delay-4.0) > 1e-6 || atStart.Offset != 0 {
+		test.Fatalf("at elapsed=0 expected delay=4 offset=0, got delay=%v offset=%v", atStart.Delay, atStart.Offset)
+	}
+
+	midScene := trackEventOf(show, 0, *exitTrack, 2500*time.Millisecond)
+	if math.Abs(midScene.Delay-1.5) > 1e-6 || midScene.Offset != 0 {
+		test.Fatalf("at elapsed=2.5s expected delay=1.5 offset=0, got delay=%v offset=%v", midScene.Delay, midScene.Offset)
+	}
+
+	nearEnd := trackEventOf(show, 0, *exitTrack, 4400*time.Millisecond)
+	if nearEnd.Delay != 0 || math.Abs(nearEnd.Offset-0.4) > 1e-6 {
+		test.Fatalf("at elapsed=4.4s expected delay=0 offset=0.4, got delay=%v offset=%v", nearEnd.Delay, nearEnd.Offset)
+	}
+
+	situation := newSituation()
+	events := situation.listen(test.Context())
+	<-events
+	<-events
+	done := make(chan struct{})
+	run := &_Run{
+		situation:  situation,
+		clock:      newPausedClock(),
+		show:       show,
+		startPoint: film.ResolvedPoint{SceneIndex: 0, Position: film.Position{Stretch: 1, Step: 1}, Offset: 500 * time.Millisecond},
+		cancel:     func() {},
+		done:       done,
+	}
+	situation.enter(run)
+	<-events
+	run.syncTracks(0)
+	synced := <-events
+	if synced.Kind != bedEvent || synced.Track != "exit_sting" || math.Abs(synced.Delay-1.0) > 1e-6 {
+		test.Fatalf("syncTracks from 3s into 5s scene expected delay=1.0, got %+v", synced)
+	}
+
+	clock := newPausedClock()
+	snapshot := _RunSnapshot{
+		show:    show,
+		clock:   clock,
+		done:    done,
+		playing: &_PlayingStretch{scene: 0, stretch: 1, started: clock.Now().Add(-1 * time.Second)},
+	}
+	sounding := snapshot.sounding()
+	if len(sounding) == 0 || sounding[0].Track != "exit_sting" || math.Abs(sounding[0].Delay-1.0) > 1e-6 {
+		test.Fatalf("late SSE join at 3s into 5s scene expected exit_sting delay=1.0, got %+v", sounding)
+	}
+
+	endedSnapshot := snapshot
+	endedSnapshot.ended = true
+	if got := endedSnapshot.sounding(); got != nil {
+		test.Fatalf("ended run snapshot should return nil sounding, got %+v", got)
+	}
+
+	brokenSnapshot := snapshot
+	brokenSnapshot.problem = "boom"
+	if got := brokenSnapshot.sounding(); got != nil {
+		test.Fatalf("broken run snapshot should return nil sounding, got %+v", got)
+	}
+
+	close(done)
+	if got := snapshot.sounding(); got != nil {
+		test.Fatalf("closed done run snapshot should return nil sounding, got %+v", got)
+	}
+}
+
+func TestSessionCommandContextBridgesCallerAndShowParentCancellation(test *testing.T) {
+	type _ValueKey struct{}
+	root, cancelRoot := context.WithCancel(test.Context())
+	defer cancelRoot()
+	showRoot, cancelShows := context.WithCancelCause(root)
+	session := &_Session{root: root, showRoot: showRoot, cancelShows: cancelShows}
+	showCtx := context.WithValue(showRoot, _ValueKey{}, "kept-value")
+
+	callerCtx, cancelCaller := context.WithCancel(test.Context())
+	bridged, cleanup := session.commandContext(callerCtx, showCtx)
+	if bridged.Value(_ValueKey{}) != "kept-value" {
+		test.Fatalf("bridged context lost show value: %v", bridged.Value(_ValueKey{}))
+	}
+	cancelCaller()
+	select {
+	case <-bridged.Done():
+	case <-time.After(time.Second):
+		test.Fatal("bridged context did not cancel when caller cancelled")
+	}
+	cleanup()
+
+	alreadyCancelled, cancelNow := context.WithCancel(test.Context())
+	cancelNow()
+	immediate, cleanupImmediate := session.commandContext(alreadyCancelled, showCtx)
+	if immediate.Err() == nil {
+		test.Fatal("expected already-cancelled caller to produce immediately cancelled commandContext")
+	}
+	cleanupImmediate()
+
+	bridgedParent, cleanupParent := session.commandContext(test.Context(), showCtx)
+	cancelShows(errors.New("setup died"))
+	select {
+	case <-bridgedParent.Done():
+	case <-time.After(time.Second):
+		test.Fatal("bridged context did not cancel when showParent cancelled")
+	}
+	cleanupParent()
+}
+
+func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *testing.T) {
+	situation := newSituation()
+	show := &_Show{
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	clock := newPausedClock()
+	done := make(chan struct{})
+	run := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      show,
+		cancel:    func() { close(done) },
+		done:      done,
+	}
+	situation.enter(run)
+	studio := &Studio{
+		session: &_Session{
+			root:      test.Context(),
+			clock:     clock,
+			situation: situation,
+		},
+		situation: situation,
+	}
+
+	cancelled, cancel := context.WithCancel(test.Context())
+	cancel()
+
+	if _, err := studio.Inspect(cancelled, Question{Selector: "body"}); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Inspect expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Audit(cancelled); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Audit expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Shot(cancelled, ShotRequest{}); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Shot expected context.Canceled, got %v", err)
+	}
+	if err := studio.PerformStep(cancelled, `{click: "#go"}`); !errors.Is(err, context.Canceled) {
+		test.Fatalf("PerformStep expected context.Canceled, got %v", err)
+	}
+	situation.close()
+}
+
+func TestSessionShootRejectsOffsetOnHere(test *testing.T) {
+	situation := newSituation()
+	show := &_Show{
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	situation.enter(_Showing{_Place: _Place{show: show}})
+	session := &_Session{
+		root:      test.Context(),
+		clock:     newPausedClock(),
+		situation: situation,
+	}
+
+	_, err := session.shoot(test.Context(), ShotRequest{At: "here+1s"})
+	if err == nil || !strings.Contains(err.Error(), "offset") {
+		test.Fatalf("expected clear offset error for here+1s, got %v", err)
+	}
+}
+
+func TestIsCanonicalFilmedSceneRejectsSlicedLiveAndOverriddenTakes(test *testing.T) {
+	densityOne := 1.0
+	densityTwo := 2.0
+	canonical := script.Moviefilm{FramesPerSecond: 30, Density: &densityOne}
+	fullScene := film.ScenePlay{}
+
+	if !isCanonicalFilmedScene(fullScene, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected full non-live scene at canonical fps/density to be canonical")
+	}
+	if isCanonicalFilmedScene(fullScene, FilmRequest{}, canonical, canonical, true) {
+		test.Fatal("expected live take scene not to be canonical")
+	}
+	if isCanonicalFilmedScene(film.ScenePlay{FromLive: true}, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected FromLive scene not to be canonical")
+	}
+	if isCanonicalFilmedScene(film.ScenePlay{From: film.Position{Stretch: 1}}, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected sliced From scene not to be canonical")
+	}
+	if isCanonicalFilmedScene(film.ScenePlay{FromOffset: time.Second}, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected sliced FromOffset scene not to be canonical")
+	}
+	stopPos := film.Position{Stretch: 1}
+	if isCanonicalFilmedScene(film.ScenePlay{To: &stopPos}, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected sliced To scene not to be canonical")
+	}
+	stopOffset := time.Second
+	if isCanonicalFilmedScene(film.ScenePlay{ToOffset: &stopOffset}, FilmRequest{}, canonical, canonical, false) {
+		test.Fatal("expected sliced ToOffset scene not to be canonical")
+	}
+	if isCanonicalFilmedScene(fullScene, FilmRequest{Fps: 15}, canonical, script.Moviefilm{FramesPerSecond: 15, Density: &densityOne}, false) {
+		test.Fatal("expected fps-overridden scene not to be canonical")
+	}
+	if isCanonicalFilmedScene(fullScene, FilmRequest{Density: 2}, canonical, script.Moviefilm{FramesPerSecond: 30, Density: &densityTwo}, false) {
+		test.Fatal("expected density-overridden scene not to be canonical")
 	}
 }

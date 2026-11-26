@@ -15,7 +15,7 @@ type _Snapshot interface {
 
 type _Phase interface {
 	capture() _Snapshot
-	awaitStillness(ctx context.Context)
+	awaitStillness(ctx context.Context) error
 	leave()
 }
 
@@ -39,7 +39,7 @@ func (place _Place) stateAs(status string) State {
 
 func (place _Place) sounding() []Event { return nil }
 
-func (place _Place) awaitStillness(context.Context) {}
+func (place _Place) awaitStillness(ctx context.Context) error { return ctx.Err() }
 
 func (place _Place) leave() {}
 
@@ -120,9 +120,10 @@ func (situation *_Situation) enter(next _Phase) uint64 {
 		run.generation = generation
 	}
 	situation.phase = next
+	state := situation.phase.capture().report()
+	situation.audience.tell(Event{Kind: stateEvent, State: &state})
 	situation.lock.Unlock()
 
-	situation.publish()
 	return generation
 }
 
@@ -181,12 +182,6 @@ func (situation *_Situation) finishRun(generation uint64, problem string) bool {
 	return true
 }
 
-func (situation *_Situation) isCurrent(generation uint64) bool {
-	situation.lock.Lock()
-	defer situation.lock.Unlock()
-	return situation.generation == generation
-}
-
 func (situation *_Situation) capture() _Snapshot {
 	situation.lock.Lock()
 	captured := situation.phase.capture()
@@ -194,11 +189,11 @@ func (situation *_Situation) capture() _Snapshot {
 	return captured
 }
 
-func (situation *_Situation) awaitStillness(ctx context.Context) {
+func (situation *_Situation) awaitStillness(ctx context.Context) error {
 	situation.lock.Lock()
 	phase := situation.phase
 	situation.lock.Unlock()
-	phase.awaitStillness(ctx)
+	return phase.awaitStillness(ctx)
 }
 
 func (situation *_Situation) place() _Place {
@@ -215,8 +210,10 @@ func (situation *_Situation) snapshot() (State, _Place) {
 }
 
 func (situation *_Situation) publish() {
-	state := situation.state()
+	situation.lock.Lock()
+	state := situation.phase.capture().report()
 	situation.audience.tell(Event{Kind: stateEvent, State: &state})
+	situation.lock.Unlock()
 }
 
 func (situation *_Situation) publishFor(generation uint64) {
@@ -225,24 +222,30 @@ func (situation *_Situation) publishFor(generation uint64) {
 		situation.lock.Unlock()
 		return
 	}
-	captured := situation.phase.capture()
-	situation.lock.Unlock()
-	state := captured.report()
+	state := situation.phase.capture().report()
 	situation.audience.tell(Event{Kind: stateEvent, State: &state})
+	situation.lock.Unlock()
 }
 
 func (situation *_Situation) tellFor(generation uint64, events ...Event) {
-	if !situation.isCurrent(generation) {
+	situation.lock.Lock()
+	if situation.generation != generation {
+		situation.lock.Unlock()
 		return
 	}
 	for _, event := range events {
 		situation.audience.tell(event)
 	}
+	situation.lock.Unlock()
 }
 
 func (situation *_Situation) listen(ctx context.Context) <-chan Event {
-	captured := situation.capture()
+	situation.lock.Lock()
+	captured := situation.phase.capture()
 	state := captured.report()
 	backlog := append([]Event{{Kind: stateEvent, State: &state}, {Kind: hushEvent}}, captured.sounding()...)
-	return situation.audience.listenAfter(ctx, backlog)
+	listener, watch := situation.audience.register(backlog)
+	situation.lock.Unlock()
+	watch(ctx)
+	return listener
 }

@@ -75,8 +75,7 @@ func TestACancelledSleeperLeavesAPausedClock(test *testing.T) {
 func (clock *_Clock) isStillWithin(test *testing.T, length time.Duration) bool {
 	ctx, cancel := context.WithTimeout(test.Context(), length)
 	defer cancel()
-	clock.awaitStillness(ctx, nil)
-	return ctx.Err() == nil
+	return clock.awaitStillness(ctx, nil) == nil
 }
 
 func TestAPausedClockIsNotStillUntilASleeperIsHeld(test *testing.T) {
@@ -105,5 +104,15 @@ func TestASleeperThatLeftNoLongerKeepsThePausedClockStill(test *testing.T) {
 
 	if clock.isStillWithin(test, 100*time.Millisecond) {
 		test.Error("the clock was said to be still after its only sleeper left")
+	}
+}
+
+func TestClockAwaitStillnessReturnsContextErrorWhenCancelled(test *testing.T) {
+	clock := newPausedClock()
+	ctx, cancel := context.WithCancel(test.Context())
+	cancel()
+
+	if err := clock.awaitStillness(ctx, nil); err != context.Canceled {
+		test.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

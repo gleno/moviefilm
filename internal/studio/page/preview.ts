@@ -4,7 +4,7 @@ type Scene = { id: string; length: number; beats: Beat[] };
 type Anchor = { name: string; scene: number; at: number };
 type State = { status: string; note?: string; problem?: string; position: Position; scenes: Scene[]; anchors?: Anchor[]; clips?: string[] };
 type Played = { kind: string; track?: string; state?: State; clip?: string; volume?: number; offset?: number; delay?: number; loop?: boolean; fade?: number; sounds?: Played[] };
-type Started = { source: AudioBufferSourceNode; gain: GainNode };
+type Started = { source: AudioBufferSourceNode; gain: GainNode; startAt: number };
 type Bed = { source: AudioBufferSourceNode; ending: GainNode };
 
 function find<T extends HTMLElement>(id: string): T {
@@ -15,6 +15,8 @@ const audio = new AudioContext();
 const buffers = new Map<string, Promise<AudioBuffer>>();
 const sounding = new Set<AudioBufferSourceNode>();
 const tracks = new Map<string, Promise<Bed | null>>();
+const trackEpochs = new Map<string, number>();
+let hushEpoch = 0;
 let state: State | null = null;
 let drawnTimeline = "";
 let drawnAnchors = "";
@@ -24,48 +26,83 @@ function bufferOf(clip: string): Promise<AudioBuffer> {
   let buffer = buffers.get(clip);
   if (!buffer) {
     buffer = fetch(`/clip/${clip}`)
-      .then((response) => response.arrayBuffer())
-      .then((bytes) => audio.decodeAudioData(bytes));
+      .then((response) => {
+        if (!response.ok) throw new Error(`clip ${clip}: ${response.status}`);
+        return response.arrayBuffer();
+      })
+      .then((bytes) => audio.decodeAudioData(bytes))
+      .catch((error) => {
+        if (buffers.get(clip) === buffer) buffers.delete(clip);
+        throw error;
+      });
     buffers.set(clip, buffer);
   }
   return buffer;
 }
 
-async function startSource(played: Played, into: AudioNode = audio.destination): Promise<Started | null> {
+async function startSource(played: Played, into: AudioNode = audio.destination, isStale?: () => boolean): Promise<Started | null> {
   if (!played.clip) return null;
+  const epoch = hushEpoch;
   const due = audio.currentTime + (played.delay ?? 0);
-  const buffer = await bufferOf(played.clip);
+  let buffer: AudioBuffer;
+  try {
+    buffer = await bufferOf(played.clip);
+  } catch {
+    return null;
+  }
+  if (epoch !== hushEpoch || isStale?.()) return null;
   const late = Math.max(audio.currentTime - due, 0);
   const offset = (played.offset ?? 0) + (played.loop ? 0 : late);
   if (!played.loop && offset >= buffer.duration) return null;
   const source = audio.createBufferSource();
   const gain = audio.createGain();
+  const volume = played.volume ?? 1;
   source.buffer = buffer;
   source.loop = played.loop ?? false;
-  gain.gain.value = played.volume ?? 1;
+  gain.gain.value = played.fade ? 0 : volume;
   source.connect(gain).connect(into);
   source.addEventListener("ended", () => sounding.delete(source));
   sounding.add(source);
-  source.start(Math.max(due, audio.currentTime), offset);
-  return { source, gain };
+  const startAt = Math.max(due, audio.currentTime);
+  source.start(startAt, offset);
+  return { source, gain, startAt };
+}
+
+function stopTrack(running: Promise<Bed | null>) {
+  void running.then((bed) => {
+    if (!bed) return;
+    try {
+      bed.source.stop();
+    } catch {}
+    bed.ending.disconnect();
+    sounding.delete(bed.source);
+  });
 }
 
 function hush() {
-  for (const source of sounding) source.stop();
+  hushEpoch++;
+  for (const source of sounding) {
+    try {
+      source.stop();
+    } catch {}
+  }
   sounding.clear();
+  for (const running of tracks.values()) stopTrack(running);
   tracks.clear();
 }
 
-async function startTrack(played: Played): Promise<Bed | null> {
+async function startTrack(played: Played, trackName: string, trackEpoch: number): Promise<Bed | null> {
   const ending = audio.createGain();
   ending.connect(audio.destination);
-  const started = await startSource(played, ending);
-  if (!started) return null;
+  const started = await startSource(played, ending, () => trackEpochs.get(trackName) !== trackEpoch);
+  if (!started) {
+    ending.disconnect();
+    return null;
+  }
   const volume = played.volume ?? 1;
-  const startAt = audio.currentTime + (played.delay ?? 0);
   if (played.fade) {
-    started.gain.gain.setValueAtTime(0, startAt);
-    started.gain.gain.linearRampToValueAtTime(volume, startAt + played.fade);
+    started.gain.gain.setValueAtTime(0, started.startAt);
+    started.gain.gain.linearRampToValueAtTime(volume, started.startAt + played.fade);
   }
   return { source: started.source, ending };
 }
@@ -74,10 +111,12 @@ function endTrack(played: Played) {
   const trackName = played.track || "bed";
   const running = tracks.get(trackName);
   if (!running) return;
+  const epoch = hushEpoch;
   const fadesFrom = audio.currentTime + (played.delay ?? 0);
   const silentAt = fadesFrom + (played.fade ?? 0);
   void running.then((ended) => {
-    if (!ended) return;
+    if (!ended || epoch !== hushEpoch) return;
+    if (tracks.get(trackName) === running) tracks.delete(trackName);
     const level = ended.ending.gain;
     const held = level.value;
     level.cancelScheduledValues(audio.currentTime);
@@ -99,7 +138,11 @@ function hear(played: Played) {
       break;
     case "bed": {
       const trackName = played.track || "bed";
-      tracks.set(trackName, startTrack(played));
+      const previous = tracks.get(trackName);
+      if (previous) stopTrack(previous);
+      const nextEpoch = (trackEpochs.get(trackName) ?? 0) + 1;
+      trackEpochs.set(trackName, nextEpoch);
+      tracks.set(trackName, startTrack(played, trackName, nextEpoch));
       break;
     }
     case "bedEnd":
@@ -197,7 +240,7 @@ function draw(next: State) {
     ? `scene ${next.position.scene + 1} of ${next.scenes.length} · beat ${next.position.beat + 1} of ${next.scenes[next.position.scene]?.beats.length ?? 0}`
     : "";
 
-  for (const clip of next.clips ?? []) void bufferOf(clip);
+  for (const clip of next.clips ?? []) void bufferOf(clip).catch(() => {});
   if (next.status === "playing") void audio.resume();
   else void audio.suspend();
 }

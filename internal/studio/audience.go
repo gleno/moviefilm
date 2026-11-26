@@ -2,12 +2,13 @@ package studio
 
 import (
 	"context"
+	"errors"
 	"sync"
-
-	"github.com/gleno/fault"
 
 	"github.com/gleno/moviefilm/internal/film"
 )
+
+var errStudioClosed = errors.New("the studio is closed")
 
 type Event struct {
 	Kind   string  `json:"kind"`
@@ -91,7 +92,7 @@ func (audience *_Audience) frameAfter(ctx context.Context, seen int) (_NumberedF
 		closed, lastFrame, framed := audience.closed, audience.lastFrame, audience.framed
 		audience.lock.Unlock()
 		if closed {
-			return _NumberedFrame{}, fault.Errorf("the studio is closed")
+			return _NumberedFrame{}, errStudioClosed
 		}
 		if lastFrame.number != seen && lastFrame.number > 0 {
 			return lastFrame, nil
@@ -104,13 +105,13 @@ func (audience *_Audience) frameAfter(ctx context.Context, seen int) (_NumberedF
 	}
 }
 
-func (audience *_Audience) listenAfter(ctx context.Context, heard []Event) <-chan Event {
+func (audience *_Audience) register(heard []Event) (chan Event, func(context.Context)) {
 	audience.lock.Lock()
 	if audience.closed {
 		audience.lock.Unlock()
 		closed := make(chan Event)
 		close(closed)
-		return closed
+		return closed, func(context.Context) {}
 	}
 	listener := make(chan Event, max(eventsKept, len(heard)))
 	for _, event := range heard {
@@ -118,16 +119,23 @@ func (audience *_Audience) listenAfter(ctx context.Context, heard []Event) <-cha
 	}
 	audience.listeners[listener] = nil
 	audience.lock.Unlock()
-	stop := context.AfterFunc(ctx, func() { audience.drop(listener) })
-	audience.lock.Lock()
-	_, listens := audience.listeners[listener]
-	if listens {
-		audience.listeners[listener] = stop
+	return listener, func(ctx context.Context) {
+		stop := context.AfterFunc(ctx, func() { audience.drop(listener) })
+		audience.lock.Lock()
+		_, listens := audience.listeners[listener]
+		if listens {
+			audience.listeners[listener] = stop
+		}
+		audience.lock.Unlock()
+		if !listens {
+			stop()
+		}
 	}
-	audience.lock.Unlock()
-	if !listens {
-		stop()
-	}
+}
+
+func (audience *_Audience) listenAfter(ctx context.Context, heard []Event) <-chan Event {
+	listener, watch := audience.register(heard)
+	watch(ctx)
 	return listener
 }
 

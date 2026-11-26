@@ -317,3 +317,111 @@ func TestHealthRouteAnswersImmediatelyWhileSessionTurnIsHeld(test *testing.T) {
 		test.Errorf("GET /state in broken status returned %d %+v", brokenResponse.StatusCode, broken)
 	}
 }
+
+func TestStudioLockPreservesReplacedLockDuringStaleCleanup(test *testing.T) {
+	directory := test.TempDir()
+	scriptPath := filepath.Join(directory, "script.jaml")
+	writeStudioFile(test, scriptPath, "")
+
+	serverB := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		writeJson(response, map[string]any{"ok": true, "status": pausedStatus, "voices": "live"})
+	}))
+	test.Cleanup(serverB.Close)
+
+	cleanupA, err := WriteLockWithVoices(scriptPath, "http://127.0.0.1:1", "silent")
+	if err != nil {
+		test.Fatal(err)
+	}
+	lockPath, err := LockPath(scriptPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	staleBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	cleanupB, err := WriteLockWithVoices(scriptPath, serverB.URL, "live")
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(cleanupB)
+
+	removeStaleLock(lockPath, staleBytes)
+	cleanupA()
+
+	info, ok := FindLiveStudioInfo(test.Context(), scriptPath)
+	if !ok || info.Url != serverB.URL || info.Voices != "live" {
+		test.Fatalf("newer studio lock was clobbered or unreadable: %+v (%v)", info, ok)
+	}
+
+	currentBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	removeStaleLock(lockPath, currentBytes)
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		test.Fatalf("expected matching stale lock to be removed: %v", err)
+	}
+}
+
+func TestStudioLockAndHealthAdvertiseVoicesMode(test *testing.T) {
+	situation := newSituation()
+	situation.enter(_Showing{_Place: _Place{show: &_Show{}}})
+	studio := &Studio{
+		session: &_Session{
+			opening:   Opening{Voices: "silent"},
+			root:      context.Background(),
+			situation: situation,
+		},
+		situation: situation,
+	}
+	handler, err := studio.Handler()
+	if err != nil {
+		test.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	test.Cleanup(server.Close)
+
+	response, err := http.Get(server.URL + "/health")
+	if err != nil {
+		test.Fatal(err)
+	}
+	var health struct {
+		Ok     bool   `json:"ok"`
+		Status string `json:"status"`
+		Voices string `json:"voices"`
+	}
+	decodeErr := json.UnmarshalRead(response.Body, &health)
+	response.Body.Close()
+	if decodeErr != nil {
+		test.Fatal(decodeErr)
+	}
+	if !health.Ok || health.Status != showingStatus || health.Voices != "silent" {
+		test.Fatalf("GET /health returned %+v, expected ok=true status=%q voices=%q", health, showingStatus, "silent")
+	}
+
+	directory := test.TempDir()
+	scriptPath := filepath.Join(directory, "script.jaml")
+	writeStudioFile(test, scriptPath, "")
+
+	cleanupPlain, err := WriteLock(scriptPath, server.URL)
+	if err != nil {
+		test.Fatal(err)
+	}
+	infoFromHealth, ok := FindLiveStudioInfo(test.Context(), scriptPath)
+	if !ok || infoFromHealth.Url != server.URL || infoFromHealth.Voices != "silent" {
+		test.Fatalf("FindLiveStudioInfo from plain lock returned %+v (%v)", infoFromHealth, ok)
+	}
+	cleanupPlain()
+
+	cleanupWithVoices, err := WriteLockWithVoices(scriptPath, server.URL, "live")
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(cleanupWithVoices)
+	infoFromLock, ok := FindLiveStudioInfo(test.Context(), scriptPath)
+	if !ok || infoFromLock.Url != server.URL || infoFromLock.Voices != "live" {
+		test.Fatalf("FindLiveStudioInfo from lock with voices returned %+v (%v)", infoFromLock, ok)
+	}
+}

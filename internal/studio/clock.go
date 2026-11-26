@@ -89,21 +89,24 @@ func awaitDueOrChanged(ctx context.Context, waiting _Waiting) error {
 	}
 }
 
-func (clock *_Clock) awaitStillness(ctx context.Context, done <-chan struct{}) {
+func (clock *_Clock) awaitStillness(ctx context.Context, done <-chan struct{}) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		clock.lock.Lock()
 		isStill := !clock.isPaused || clock.held > 0
 		changed := clock.changed
 		clock.lock.Unlock()
 		if isStill {
-			return
+			return nil
 		}
 		select {
 		case <-changed:
 		case <-done:
-			return
+			return nil
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		}
 	}
 }

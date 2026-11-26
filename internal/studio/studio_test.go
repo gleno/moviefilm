@@ -419,6 +419,15 @@ func TestStudioHttpApiServesPreviewJsonPostRoutesAndDropsFramesRoute(test *testi
 	if fmt.Sprint(inspected["result"]) == fmt.Sprint(beforeData["result"]) {
 		test.Errorf("POST /act click did not increment #done count: before=%v after=%v", beforeData["result"], inspected["result"])
 	}
+
+	formGotoResp, err := http.Post(server.URL+"/goto", "application/x-www-form-urlencoded", strings.NewReader("at=intro&play=true"))
+	if err != nil || formGotoResp.StatusCode != http.StatusOK {
+		test.Fatalf("form POST /goto failed: %v %v", formGotoResp, err)
+	}
+	formGotoResp.Body.Close()
+	if opened.studio.session.clock.paused() {
+		test.Errorf("form POST /goto with play=true left clock paused")
+	}
 }
 
 func TestStudioLockDiscoveryFindsLiveServerAndCleansStaleLocks(test *testing.T) {

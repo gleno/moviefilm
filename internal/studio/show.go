@@ -105,6 +105,13 @@ func (show *_Show) clamp(position Position) Position {
 	return position
 }
 
+func (show *_Show) positionAt(at Position) film.Position {
+	if at.Scene >= 0 && at.Scene < len(show.beats) && at.Beat >= 0 && at.Beat < len(show.beats[at.Scene]) {
+		return show.beats[at.Scene][at.Beat]
+	}
+	return film.Position{}
+}
+
 func (show *_Show) timeAt(sceneIndex int, position film.Position) time.Duration {
 	var total time.Duration
 	for index := 0; index < sceneIndex && index < len(show.plannedScenes); index++ {
