@@ -88,6 +88,10 @@ func (stage *Stage) audit(drain bool) (AuditReport, error) {
 	if _, err := stage.call("afterPaint"); err != nil {
 		return AuditReport{}, err
 	}
+	return stage.auditNow(drain)
+}
+
+func (stage *Stage) auditNow(drain bool) (AuditReport, error) {
 	raw, err := stage.call("audit")
 	if err != nil {
 		return AuditReport{}, err
@@ -136,6 +140,10 @@ func (stage *Stage) Shot() ([]byte, error) {
 	if _, err := stage.call("afterPaint"); err != nil {
 		return nil, err
 	}
+	return stage.shotNow()
+}
+
+func (stage *Stage) shotNow() ([]byte, error) {
 	shot, err := stage.page.Screenshot(playwright.PageScreenshotOptions{
 		Type:    playwright.ScreenshotTypeJpeg,
 		Quality: playwright.Int(90),
@@ -150,6 +158,15 @@ func (stage *Stage) ShotWithAudit() ([]byte, AuditReport, error) {
 		return nil, AuditReport{}, err
 	}
 	report, err := stage.Audit()
+	return shot, report, err
+}
+
+func (stage *Stage) shotWithAuditNow() ([]byte, AuditReport, error) {
+	shot, err := stage.shotNow()
+	if err != nil {
+		return nil, AuditReport{}, err
+	}
+	report, err := stage.auditNow(true)
 	return shot, report, err
 }
 
@@ -225,10 +242,17 @@ func (stage *Stage) CaptureVirtualPoint(ctx context.Context, hurryScenes []film.
 	target.To = &stopPos
 	target.ToOffset = &stopOffset
 	target.IncludeAtStop = true
-	if _, err := stage.filmPerformance(ctx, target, nil, true); err != nil {
+	var shot []byte
+	var report AuditReport
+	_, err := stage.filmPerformanceWhileHeld(ctx, target, nil, true, func() error {
+		var captureErr error
+		shot, report, captureErr = stage.shotWithAuditNow()
+		return captureErr
+	})
+	if err != nil {
 		return nil, AuditReport{}, err
 	}
-	return stage.ShotWithAudit()
+	return shot, report, nil
 }
 
 const forgetStored = `() => {

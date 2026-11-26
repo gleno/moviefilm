@@ -63,6 +63,10 @@ func (stage *Stage) PlayScene(ctx context.Context, scenePlay film.ScenePlay, pic
 }
 
 func (stage *Stage) filmPerformance(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture, fast bool) (film.Played, error) {
+	return stage.filmPerformanceWhileHeld(ctx, scenePlay, picture, fast, nil)
+}
+
+func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture, fast bool, whileHeld func() error) (film.Played, error) {
 	clock := newFrameClock(film.FrameRate(ioc.GetProvided[script.Script](ctx).Moviefilm.FramesPerSecond))
 	ctx, fail := context.WithCancelCause(ioc.WithOverride(ctx, ioc.As[film.PlayClock](clock)))
 	defer fail(nil)
@@ -85,10 +89,20 @@ func (stage *Stage) filmPerformance(ctx context.Context, scenePlay film.ScenePla
 	if camera == nil {
 		return played, playErr
 	}
-	length, filmErr := camera.end()
+	defer func() {
+		if stage.areClocksHeld() {
+			_ = stage.letPageClocksLive()
+		}
+	}()
+	length, filmErr := camera.stopFilming()
 	played.Length = length
 	played.Closing = camera.lastShot
-	return played, fault.Coalesce(filmErr, playErr)
+	var heldErr error
+	if filmErr == nil && playErr == nil && whileHeld != nil {
+		heldErr = whileHeld()
+	}
+	releaseErr := stage.letPageClocksLive()
+	return played, fault.Coalesce(filmErr, playErr, heldErr, releaseErr)
 }
 
 func (stage *Stage) Perform(ctx context.Context, scenePlay film.ScenePlay) iter.Seq2[film.Moment, error] {
@@ -352,6 +366,16 @@ func (performance *_Performance) setScene() error {
 		}
 	}
 
+	for _, overlay := range overlayList {
+		state := nextLayers[overlay.Name]
+		if state == nil || !state.isOverlay || !state.visible || isAnchoredLayer(*state) {
+			continue
+		}
+		if err := performance.mountVisibleLayer(*state); err != nil {
+			return err
+		}
+	}
+
 	if browserLayer == nil {
 		stage.clearBrowserState()
 		if _, err := stage.call("hideApp"); err != nil {
@@ -401,8 +425,9 @@ func (performance *_Performance) setScene() error {
 		}
 	}
 
-	for _, state := range nextLayers {
-		if !state.isOverlay || !state.visible {
+	for _, overlay := range overlayList {
+		state := nextLayers[overlay.Name]
+		if state == nil || !state.isOverlay || !state.visible || !isAnchoredLayer(*state) {
 			continue
 		}
 		if err := performance.mountVisibleLayer(*state); err != nil {
@@ -735,6 +760,9 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 		}
 		if hasStop {
 			if performance.scenePlay.IncludeAtStop {
+				if toOffset == 0 && step > limit {
+					break
+				}
 				if stretch.Steps[step].At > stopAt {
 					break
 				}

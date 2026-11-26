@@ -323,6 +323,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
 
   let curtainRoot: Root | null = null;
   let curtainTimer: number | null = null;
+  let pendingCurtain: { picture: string; spec: TransitionSpec } | null = null;
   let lastCaptionBox: Box | null = initialHandoff?.lastCaptionBox ?? null;
 
   const layers = new Map<string, LayerRecord>();
@@ -487,29 +488,30 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     });
   }
 
+  function flushEffects(): Promise<void> {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => resolve();
+      channel.port2.postMessage(null);
+    });
+  }
+
+  function takeOverCurtainAnimations() {
+    const clock = (window as unknown as { moviefilmClock?: { takeOverAnimations?: () => void } }).moviefilmClock;
+    clock?.takeOverAnimations?.();
+  }
+
   function drawCurtain(picture: string, spec: TransitionSpec): Promise<void> {
     dropCurtain();
     if (!picture || !spec || spec.kind === "cut") return Promise.resolve();
     if (spec.template) {
       try {
-        const component = findComponent(spec.template, templateModules);
-        curtainLayer.hidden = false;
-        curtainRoot = createRoot(curtainLayer);
-        const shown: Shown = {
-          args: spec.args ?? {},
-          state: "",
-          previous: picture,
-          duration: spec.duration,
-        };
-        flushSync(() => curtainRoot!.render(createElement(component, shown)));
-        return afterPaint().catch((err) => {
-          dropCurtain();
-          throw err;
-        });
+        findComponent(spec.template, templateModules);
       } catch (err) {
         dropCurtain();
         throw err;
       }
+      pendingCurtain = { picture, spec };
     }
     const drawn = new Image();
     drawn.src = picture;
@@ -522,6 +524,42 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
         dropCurtain();
         throw err;
       });
+  }
+
+  function mountCurtain(): Promise<void> {
+    if (!pendingCurtain || curtainLayer.hidden) return Promise.resolve();
+    const { picture, spec } = pendingCurtain;
+    pendingCurtain = null;
+    if (!spec.template) return Promise.resolve();
+    try {
+      const component = findComponent(spec.template, templateModules);
+      curtainLayer.replaceChildren();
+      curtainRoot = createRoot(curtainLayer);
+      const shown: Shown = {
+        args: spec.args ?? {},
+        state: "",
+        previous: picture,
+        duration: spec.duration,
+      };
+      flushSync(() => curtainRoot!.render(createElement(component, shown)));
+      takeOverCurtainAnimations();
+      return flushEffects()
+        .then(() => {
+          takeOverCurtainAnimations();
+          const images = Array.from(curtainLayer.querySelectorAll("img"));
+          return Promise.all(images.map((image) => image.decode().catch(() => {})));
+        })
+        .then(() => {
+          takeOverCurtainAnimations();
+        })
+        .catch((err) => {
+          dropCurtain();
+          throw err;
+        });
+    } catch (err) {
+      dropCurtain();
+      throw err;
+    }
   }
 
   function liftCurtain(spec: TransitionSpec) {
@@ -562,6 +600,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
   }
 
   function dropCurtain() {
+    pendingCurtain = null;
     if (curtainTimer !== null) {
       window.clearTimeout(curtainTimer);
       curtainTimer = null;
@@ -777,6 +816,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
       measureInLayer,
       setCaption,
       drawCurtain,
+      mountCurtain,
       liftCurtain,
       dropCurtain,
       handoff,

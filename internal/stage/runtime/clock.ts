@@ -175,6 +175,7 @@ function startPageClock() {
       isHeld() {
         return held;
       },
+      takeOverAnimations: takeOverNewAnimations,
       step(by: number) {
         step(by);
       },

@@ -273,9 +273,35 @@ func (hands _Hands) Rest(length time.Duration) error {
 }
 
 const (
-	readyPollTimeout     = 250.0
-	readyStopPollTimeout = 50.0
+	readyPollTimeout       = 250.0
+	readyStopFallbackDelay = 15 * time.Millisecond
 )
+
+const watchAppChanges = `() => {
+	if (!window.moviefilmAnnounces) {
+		window.moviefilmAnnounces = true;
+		new MutationObserver(() => window.` + changedName + `()).observe(document, {subtree: true, childList: true, characterData: true, attributes: true});
+	}
+}`
+
+func (hands _Hands) waitForStop() (<-chan struct{}, func()) {
+	if hands.stopAt == nil {
+		return nil, func() {}
+	}
+	waitCtx, cancelWait := context.WithCancel(hands.ctx)
+	stopReached := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if hands.clock.SleepUntil(waitCtx, *hands.stopAt) == nil {
+			close(stopReached)
+		}
+	}()
+	return stopReached, func() {
+		cancelWait()
+		<-done
+	}
+}
 
 func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if ready == nil {
@@ -296,16 +322,11 @@ func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if err != nil {
 		return err
 	}
-	timeout := readyPollTimeout
 	if hands.stopAt != nil {
-		timeout = readyStopPollTimeout
+		return hands.awaitReadySelectorWithStop(app, selector)
 	}
-	waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(timeout)}
+	waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(readyPollTimeout)}
 	for {
-		if hands.pastStop() {
-			hands.markStopped()
-			return nil
-		}
 		if err := hands.ctx.Err(); err != nil {
 			return err
 		}
@@ -320,6 +341,53 @@ func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 			continue
 		}
 		return fault.Wrapf(err, "stage: waiting for %s", selector)
+	}
+}
+
+func (hands _Hands) awaitReadySelectorWithStop(app playwright.Frame, selector string) error {
+	stopReached, cancelStop := hands.waitForStop()
+	defer cancelStop()
+	for {
+		if hands.pastStop() {
+			hands.markStopped()
+			return nil
+		}
+		if err := hands.ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := app.Evaluate(watchAppChanges); err != nil && !isGoingToAnotherPage(err) {
+			if ctxErr := hands.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fault.Wrapf(err, "stage: watching for %s", selector)
+		}
+		visible, err := app.Locator(selector).First().IsVisible()
+		if err == nil && visible {
+			return nil
+		}
+		if ctxErr := hands.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if err != nil && !isGoingToAnotherPage(err) {
+			return fault.Wrapf(err, "stage: waiting for %s", selector)
+		}
+		if !hands.clock.Now().Before(*hands.stopAt) {
+			hands.markStopped()
+			return nil
+		}
+		timer := time.NewTimer(readyStopFallbackDelay)
+		select {
+		case <-stopReached:
+			timer.Stop()
+			hands.markStopped()
+			return nil
+		case <-hands.stage.changed:
+			timer.Stop()
+		case <-timer.C:
+		case <-hands.ctx.Done():
+			timer.Stop()
+			return hands.ctx.Err()
+		}
 	}
 }
 
@@ -340,22 +408,8 @@ func (hands _Hands) awaitReadyAnswer(ready *jaml.Expression) error {
 	if err != nil {
 		return err
 	}
-	var stopReached chan struct{}
-	if hands.stopAt != nil {
-		waitCtx, cancelWait := context.WithCancel(hands.ctx)
-		stopReached = make(chan struct{})
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if hands.clock.SleepUntil(waitCtx, *hands.stopAt) == nil {
-				close(stopReached)
-			}
-		}()
-		defer func() {
-			cancelWait()
-			<-done
-		}()
-	}
+	stopReached, cancelStop := hands.waitForStop()
+	defer cancelStop()
 	for {
 		if hands.pastStop() {
 			hands.markStopped()
@@ -375,6 +429,10 @@ func (hands _Hands) awaitReadyAnswer(ready *jaml.Expression) error {
 		isReady, err := hands.script.IsReady(hands.ctx, ready, textAndAddress[0], textAndAddress[1])
 		if err != nil || isReady {
 			return err
+		}
+		if hands.stopAt != nil && !hands.clock.Now().Before(*hands.stopAt) {
+			hands.markStopped()
+			return nil
 		}
 		select {
 		case <-hands.stage.changed:

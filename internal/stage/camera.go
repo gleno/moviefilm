@@ -62,19 +62,21 @@ func (clock *_FrameClock) step() {
 }
 
 type _Camera struct {
-	stage      *Stage
-	picture    film.Picture
-	clock      *_FrameClock
-	transition *script.Transition
-	fast       bool
-	lastShot   []byte
-	cut        chan struct{}
-	filmed     chan error
-	end        func() (time.Duration, error)
+	stage       *Stage
+	picture     film.Picture
+	clock       *_FrameClock
+	transition  *script.Transition
+	fast        bool
+	lastShot    []byte
+	cut         chan struct{}
+	filmed      chan error
+	stopFilming func() (time.Duration, error)
+	end         func() (time.Duration, error)
 }
 
 func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, fail context.CancelCauseFunc) (*_Camera, error) {
 	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, cut: make(chan struct{}), filmed: make(chan error, 1)}
+	camera.stopFilming = sync.OnceValues(camera.cutAndJoin)
 	camera.end = sync.OnceValues(camera.stop)
 	if err := stage.holdPageClocks(); err != nil {
 		return nil, err
@@ -94,6 +96,9 @@ func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, trans
 }
 
 func (camera *_Camera) open() error {
+	if err := camera.stage.mountCurtain(camera.transition); err != nil {
+		return err
+	}
 	if err := camera.takeFrame(); err != nil {
 		return err
 	}
@@ -153,7 +158,7 @@ func (camera *_Camera) awaits(due time.Time) bool {
 	}
 }
 
-func (camera *_Camera) stop() (time.Duration, error) {
+func (camera *_Camera) cutAndJoin() (time.Duration, error) {
 	close(camera.cut)
 	filmErr := <-camera.filmed
 	length := camera.clock.length()
@@ -161,7 +166,12 @@ func (camera *_Camera) stop() (time.Duration, error) {
 	if camera.picture != nil && len(camera.lastShot) > 0 {
 		lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
 	}
-	return length, fault.Coalesce(filmErr, lastErr, camera.stage.letPageClocksLive())
+	return length, fault.Coalesce(filmErr, lastErr)
+}
+
+func (camera *_Camera) stop() (time.Duration, error) {
+	length, err := camera.stopFilming()
+	return length, fault.Coalesce(err, camera.stage.letPageClocksLive())
 }
 
 func (stage *Stage) shootFrame() ([]byte, error) {

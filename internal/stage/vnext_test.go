@@ -459,8 +459,8 @@ moviefilm:
       steps:
         - anchor: intro_start
         - say: "Red."
-        - anchor: turn_blue
         - layer: {name: card, state: blue}
+        - anchor: turn_blue
         - say: "Blue."
         - anchor: end_one
     - id: two

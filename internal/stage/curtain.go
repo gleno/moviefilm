@@ -15,6 +15,14 @@ func (stage *Stage) drawCurtain(picture []byte, transition *script.Transition) e
 	return err
 }
 
+func (stage *Stage) mountCurtain(transition *script.Transition) error {
+	if transition == nil || transition.Kind == script.TransitionCut || transition.Template == "" {
+		return nil
+	}
+	_, err := stage.call("mountCurtain")
+	return err
+}
+
 func (stage *Stage) liftCurtain(transition *script.Transition) error {
 	if transition == nil || transition.Kind == script.TransitionCut {
 		return nil
