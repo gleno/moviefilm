@@ -105,7 +105,7 @@ func (stage *Stage) Audit() (AuditReport, error) {
 	if pageErrors == nil {
 		pageErrors = []string{}
 	}
-	consoleErrors := stage.ConsoleErrors()
+	consoleErrors := stage.takeConsoleErrors()
 	if consoleErrors == nil {
 		consoleErrors = []string{}
 	}
@@ -158,7 +158,7 @@ func (stage *Stage) CaptureVirtualRange(ctx context.Context, plannedRange film.P
 			sampled:    &sampled,
 		}
 		if err := stage.drawCurtain(prepared.ScenePlay.OpensOn, prepared.ScenePlay.Scene.Transition); err != nil {
-			return nil, AuditReport{}, err
+			return nil, AuditReport{}, fault.Coalesce(err, stage.dropCurtain())
 		}
 		played, err := stage.filmPerformance(ctx, prepared.ScenePlay, collector, true)
 		dropErr := stage.dropCurtain()
@@ -241,6 +241,7 @@ func (stage *Stage) ResetApp() error {
 }
 
 func (stage *Stage) ShowAlone(shown Shown) error {
+	stage.clearConsoleErrors()
 	if _, err := stage.call("clearLayers", []string{}); err != nil {
 		return err
 	}
@@ -274,7 +275,11 @@ func (stage *Stage) Evaluate(side Side, expression string) (any, error) {
 	var answer any
 	var err error
 	if side == InApp {
-		answer, err = stage.app().Evaluate(expression)
+		app, appErr := stage.requireApp()
+		if appErr != nil {
+			return nil, appErr
+		}
+		answer, err = app.Evaluate(expression)
 	} else {
 		answer, err = stage.page.Evaluate(expression)
 	}
@@ -285,10 +290,14 @@ func (stage *Stage) Inspect(side Side, selector string) (any, error) {
 	if side != InApp {
 		return stage.call("inspect", selector)
 	}
+	app, err := stage.requireApp()
+	if err != nil {
+		return nil, err
+	}
 	source, err := stage.call("inspectSource")
 	if err != nil {
 		return nil, err
 	}
-	answer, err := stage.app().Evaluate("(selector) => ("+source.(string)+")(selector)", selector)
+	answer, err := app.Evaluate("(selector) => ("+source.(string)+")(selector)", selector)
 	return answer, fault.Wrap(err, "stage: inspecting the app")
 }

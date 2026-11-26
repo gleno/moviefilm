@@ -148,7 +148,9 @@ func writeEntry(templates map[string]script.Template) string {
 		fmt.Fprintf(&entry, "%q: template%d, ", name, index)
 	}
 	entry.WriteString("};\n")
-	entry.WriteString("if ((window as unknown as { moviefilm?: { updateTemplates: (m: unknown) => void } }).moviefilm) { (window as unknown as { moviefilm: { updateTemplates: (m: unknown) => void } }).moviefilm.updateTemplates(modules); } else { startStage(modules); }\n")
+	entry.WriteString("const existing = (window as unknown as { moviefilm?: { handoff?: () => unknown } }).moviefilm;\n")
+	entry.WriteString("const handoff = existing?.handoff ? existing.handoff() : undefined;\n")
+	entry.WriteString("startStage(modules, handoff as never);\n")
 	return entry.String()
 }
 

@@ -172,6 +172,9 @@ function startPageClock() {
     },
     moviefilmClock: {
       hold,
+      isHeld() {
+        return held;
+      },
       step(by: number) {
         step(by);
       },
@@ -183,7 +186,16 @@ function startPageClock() {
       live,
     },
   });
-  live();
+  try {
+    const topClock =
+      window.top && window.top !== window
+        ? (window.top as unknown as { moviefilmClock?: { isHeld?: () => boolean } }).moviefilmClock
+        : undefined;
+    if (topClock?.isHeld?.()) hold();
+    else live();
+  } catch {
+    live();
+  }
 }
 
 startPageClock();

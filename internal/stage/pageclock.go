@@ -43,7 +43,11 @@ func (stage *Stage) startPageClocks() error {
 }
 
 func (stage *Stage) holdPageClocks() error {
+	stage.setClocksHeld(true)
 	_, err := stage.inEveryFrame(nil, holdPageClock)
+	if err != nil {
+		stage.setClocksHeld(false)
+	}
 	return err
 }
 
@@ -65,6 +69,7 @@ func (stage *Stage) finishStageAnimations() error {
 }
 
 func (stage *Stage) letPageClocksLive() error {
+	stage.setClocksHeld(false)
 	_, err := stage.inEveryFrame(nil, livePageClock)
 	return err
 }

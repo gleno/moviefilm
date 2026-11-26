@@ -54,9 +54,14 @@ type Stage struct {
 	browserIn        string
 	liveLayers       map[string]*_LayerState
 
-	lock         sync.Mutex
-	pageErrors   []string
-	consoleLines []string
+	lock          sync.Mutex
+	closeOnce     sync.Once
+	closeErr      error
+	stopClose     func() bool
+	clocksHeld    bool
+	pageErrors    []string
+	consoleLines  []string
+	consoleErrors []string
 }
 
 func Open(ctx context.Context) (*Stage, error) {
@@ -84,8 +89,28 @@ func openAt(ctx context.Context, density float64) (*Stage, error) {
 		stage.Close()
 		return nil, err
 	}
-	context.AfterFunc(ctx, func() { stage.Close() })
+	stopClose := context.AfterFunc(ctx, func() { stage.Close() })
+	stage.lock.Lock()
+	if stage.driver == nil {
+		stage.lock.Unlock()
+		stopClose()
+	} else {
+		stage.stopClose = stopClose
+		stage.lock.Unlock()
+	}
 	return stage, nil
+}
+
+func (stage *Stage) Density() float64 {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	return stage.density
+}
+
+func (stage *Stage) setDensity(density float64) {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	stage.density = density
 }
 
 func (stage *Stage) Load(ctx context.Context) ([]string, error) {
@@ -109,6 +134,7 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	stage.clearLayerState()
+	stage.clearConsoleErrors()
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: starting the templates")
 	}
@@ -120,7 +146,7 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 func (stage *Stage) ReloadTemplates(ctx context.Context) ([]string, error) {
 	loaded := ioc.GetProvided[script.Script](ctx)
 	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
-	if !stage.loaded || stage.density != loaded.Moviefilm.PixelDensity() || stage.size != loaded.Moviefilm.Size || stage.site != site {
+	if !stage.loaded || stage.Density() != loaded.Moviefilm.PixelDensity() || stage.size != loaded.Moviefilm.Size || stage.site != site {
 		return stage.Load(ctx)
 	}
 	bundle, err := bundleTemplates(ctx, loaded)
@@ -130,9 +156,11 @@ func (stage *Stage) ReloadTemplates(ctx context.Context) ([]string, error) {
 	if err := checkTemplateExports(loaded); err != nil {
 		return nil, err
 	}
+	stage.clearConsoleErrors()
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: hot-reloading templates")
 	}
+	stage.pruneRemovedTemplates(loaded.Templates)
 	return bundle.sources, stage.takePageError()
 }
 
@@ -141,6 +169,9 @@ const blankPagePath = "/.moviefilm-stage"
 func (stage *Stage) openBlankPageOnTheSiteOf(scenes []script.Scene) error {
 	site, filmsASite := siteOfTheFirstFilmedPage(scenes)
 	if !filmsASite {
+		if _, err := stage.page.Goto("about:blank"); err != nil {
+			return fault.Wrap(err, "stage: clearing the blank page")
+		}
 		return fault.Wrap(stage.page.SetContent(blankPage), "stage: opening the blank page")
 	}
 	address := site + blankPagePath
@@ -178,25 +209,26 @@ func (stage *Stage) start(density float64) error {
 }
 
 func (stage *Stage) drawAt(density float64) error {
-	if stage.density == density {
+	if stage.Density() == density {
 		return nil
 	}
-	stage.density = 0
+	stage.setDensity(0)
 	stage.loaded = false
 	if err := stage.openPageAt(density); err != nil {
 		return err
 	}
-	stage.density = density
+	stage.setDensity(density)
 	return nil
 }
 
 func (stage *Stage) openPageAt(density float64) error {
-	if err := stage.restartBrowserAt(density); err != nil {
+	browser, err := stage.restartBrowserAt(density)
+	if err != nil {
 		return err
 	}
 	stage.clearLayerState()
-	var err error
-	if stage.page, err = stage.browser.NewPage(playwright.BrowserNewPageOptions{DeviceScaleFactor: playwright.Float(density)}); err != nil {
+	stage.clearConsoleErrors()
+	if stage.page, err = browser.NewPage(playwright.BrowserNewPageOptions{DeviceScaleFactor: playwright.Float(density)}); err != nil {
 		return fault.Wrap(err, "stage: opening the page")
 	}
 	if stage.devtools, err = stage.page.Context().NewCDPSession(stage.page); err != nil {
@@ -207,37 +239,46 @@ func (stage *Stage) openPageAt(density float64) error {
 	}
 	stage.page.OnPageError(stage.notePageError)
 	stage.page.OnConsole(stage.noteConsoleLine)
-	stage.page.OnFrameNavigated(func(playwright.Frame) { stage.noteChanged() })
+	stage.page.OnFrameNavigated(func(frame playwright.Frame) {
+		stage.noteChanged()
+		if stage.areClocksHeld() {
+			go func() {
+				if stage.areClocksHeld() {
+					_, _ = frame.Evaluate(holdPageClock)
+				}
+			}()
+		}
+	})
 	return fault.Wrap(stage.page.ExposeBinding(changedName, func(*playwright.BindingSource, ...any) any {
 		stage.noteChanged()
 		return nil
 	}), "stage: listening to the page")
 }
 
-func (stage *Stage) restartBrowserAt(density float64) error {
+func (stage *Stage) restartBrowserAt(density float64) (playwright.Browser, error) {
 	stage.lock.Lock()
 	driver, running := stage.driver, stage.browser
 	stage.browser = nil
 	stage.lock.Unlock()
 	if driver == nil {
-		return fault.Errorf("stage: the stage is closed")
+		return nil, fault.Errorf("stage: the stage is closed")
 	}
 	if running != nil {
 		running.Close()
 	}
 	started, err := driver.Chromium.Launch(playwright.BrowserTypeLaunchOptions{Headless: playwright.Bool(true), Args: browserArguments(density)})
 	if err != nil {
-		return fault.Wrap(err, "stage: starting the browser")
+		return nil, fault.Wrap(err, "stage: starting the browser")
 	}
 	stage.lock.Lock()
 	if stage.driver == nil {
 		stage.lock.Unlock()
 		started.Close()
-		return fault.Errorf("stage: the stage is closed")
+		return nil, fault.Errorf("stage: the stage is closed")
 	}
 	stage.browser = started
 	stage.lock.Unlock()
-	return nil
+	return started, nil
 }
 
 var drawWithoutWaitingForAScreen = []string{"--disable-frame-rate-limit", "--disable-gpu-vsync"}
@@ -253,17 +294,34 @@ func browserArguments(density float64) []string {
 }
 
 func (stage *Stage) Close() error {
+	stage.closeOnce.Do(func() {
+		stage.lock.Lock()
+		browser, driver, stopClose := stage.browser, stage.driver, stage.stopClose
+		stage.browser, stage.driver, stage.stopClose = nil, nil, nil
+		stage.lock.Unlock()
+		if stopClose != nil {
+			stopClose()
+		}
+		if browser != nil {
+			browser.Close()
+		}
+		if driver != nil {
+			stage.closeErr = driver.Stop()
+		}
+	})
+	return stage.closeErr
+}
+
+func (stage *Stage) setClocksHeld(held bool) {
 	stage.lock.Lock()
-	browser, driver := stage.browser, stage.driver
-	stage.browser, stage.driver = nil, nil
-	stage.lock.Unlock()
-	if browser != nil {
-		browser.Close()
-	}
-	if driver != nil {
-		return driver.Stop()
-	}
-	return nil
+	defer stage.lock.Unlock()
+	stage.clocksHeld = held
+}
+
+func (stage *Stage) areClocksHeld() bool {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	return stage.clocksHeld
 }
 
 func (stage *Stage) noteChanged() {
@@ -294,6 +352,12 @@ func (stage *Stage) noteConsoleLine(message playwright.ConsoleMessage) {
 	if extra := len(stage.consoleLines) - consoleLinesKept; extra > 0 {
 		stage.consoleLines = slices.Delete(stage.consoleLines, 0, extra)
 	}
+	if message.Type() == "error" {
+		stage.consoleErrors = append(stage.consoleErrors, message.Text())
+		if extra := len(stage.consoleErrors) - consoleLinesKept; extra > 0 {
+			stage.consoleErrors = slices.Delete(stage.consoleErrors, 0, extra)
+		}
+	}
 }
 
 func (stage *Stage) Console() []string {
@@ -305,13 +369,21 @@ func (stage *Stage) Console() []string {
 func (stage *Stage) ConsoleErrors() []string {
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
-	var errors []string
-	for _, line := range stage.consoleLines {
-		if strings.HasPrefix(line, "error: ") {
-			errors = append(errors, strings.TrimPrefix(line, "error: "))
-		}
-	}
-	return errors
+	return slices.Clone(stage.consoleErrors)
+}
+
+func (stage *Stage) takeConsoleErrors() []string {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	consoleErrors := stage.consoleErrors
+	stage.consoleErrors = nil
+	return consoleErrors
+}
+
+func (stage *Stage) clearConsoleErrors() {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	stage.consoleErrors = nil
 }
 
 func (stage *Stage) takePageErrors() []string {
@@ -349,7 +421,18 @@ func asPlainData(arguments []any) (any, error) {
 }
 
 func (stage *Stage) app() playwright.Frame {
+	if stage.page == nil {
+		return nil
+	}
 	return stage.page.Frame(playwright.PageFrameOptions{Name: playwright.String(appName)})
+}
+
+func (stage *Stage) requireApp() (playwright.Frame, error) {
+	app := stage.app()
+	if app == nil {
+		return nil, fault.Errorf("stage: no app frame is available")
+	}
+	return app, nil
 }
 
 func cloneLayer(state *_LayerState) *_LayerState {
@@ -459,5 +542,18 @@ func (stage *Stage) markLayerMounted(name string) {
 	defer stage.layerLock.Unlock()
 	if state := stage.liveLayers[name]; state != nil {
 		state.mounted = true
+	}
+}
+
+func (stage *Stage) pruneRemovedTemplates(templates map[string]script.Template) {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	for name, state := range stage.liveLayers {
+		if strings.HasPrefix(state.template, "__builtin_") {
+			continue
+		}
+		if _, exists := templates[state.template]; !exists {
+			delete(stage.liveLayers, name)
+		}
 	}
 }

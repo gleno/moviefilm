@@ -22,10 +22,22 @@ func (stage *Stage) Act(ctx context.Context, act script.Act) error {
 }
 
 type _Hands struct {
-	ctx    context.Context
-	stage  *Stage
-	script script.Script
-	clock  film.PlayClock
+	ctx     context.Context
+	stage   *Stage
+	script  script.Script
+	clock   film.PlayClock
+	stopAt  *time.Time
+	stopped *bool
+}
+
+func (hands _Hands) markStopped() {
+	if hands.stopped != nil {
+		*hands.stopped = true
+	}
+}
+
+func (hands _Hands) reachedStop() bool {
+	return hands.stopped != nil && *hands.stopped
 }
 
 func (stage *Stage) handsFor(ctx context.Context) _Hands {
@@ -125,9 +137,9 @@ func (hands _Hands) findTargetBox(target string, forLayer string) (_Box, error) 
 }
 
 func (hands _Hands) findAppBox(targetLayer string, selector string, forLayer string) (_Box, error) {
-	appFrame := hands.stage.app()
-	if appFrame == nil {
-		return _Box{}, fault.Errorf("stage: layer %q cannot target %q because no browser layer is active", forLayer, selector)
+	appFrame, err := hands.stage.requireApp()
+	if err != nil {
+		return _Box{}, fault.Wrapf(err, "stage: layer %q cannot target %q", forLayer, selector)
 	}
 	element := appFrame.Locator(selector).First()
 	count, err := element.Count()
@@ -171,13 +183,21 @@ func nonNilMap(values map[string]any) map[string]any {
 }
 
 func (hands _Hands) Click(selector string) error {
-	return fault.Wrapf(hands.stage.app().Locator(selector).First().Click(), "stage: clicking %s", selector)
+	app, err := hands.stage.requireApp()
+	if err != nil {
+		return err
+	}
+	return fault.Wrapf(app.Locator(selector).First().Click(), "stage: clicking %s", selector)
 }
 
 func (hands _Hands) Type(keystrokes []script.Keystroke) error {
 	keyboard := hands.stage.page.Keyboard()
 	due := hands.clock.Now()
 	for _, keystroke := range keystrokes {
+		if hands.stopAt != nil && due.After(*hands.stopAt) {
+			hands.markStopped()
+			return hands.clock.SleepUntil(hands.ctx, *hands.stopAt)
+		}
 		if err := hands.clock.SleepUntil(hands.ctx, due); err != nil {
 			return err
 		}
@@ -188,6 +208,10 @@ func (hands _Hands) Type(keystrokes []script.Keystroke) error {
 			return err
 		}
 		due = due.Add(keystroke.Lasts)
+	}
+	if hands.stopAt != nil && due.After(*hands.stopAt) {
+		hands.markStopped()
+		due = *hands.stopAt
 	}
 	return hands.clock.SleepUntil(hands.ctx, due)
 }
@@ -207,11 +231,19 @@ func (stage *Stage) tellOfAStruckKey() error {
 }
 
 func (hands _Hands) ScrollTo(selector string) error {
-	return fault.Wrapf(hands.stage.app().Locator(selector).First().ScrollIntoViewIfNeeded(), "stage: scrolling to %s", selector)
+	app, err := hands.stage.requireApp()
+	if err != nil {
+		return err
+	}
+	return fault.Wrapf(app.Locator(selector).First().ScrollIntoViewIfNeeded(), "stage: scrolling to %s", selector)
 }
 
 func (hands _Hands) Open(address string, ready *jaml.Expression) error {
-	if _, err := hands.stage.app().Goto(address); err != nil {
+	app, err := hands.stage.requireApp()
+	if err != nil {
+		return err
+	}
+	if _, err := app.Goto(address); err != nil {
 		return fault.Wrapf(err, "stage: going to %s", address)
 	}
 	return hands.AwaitReady(ready)
@@ -221,8 +253,15 @@ func (hands _Hands) Rest(length time.Duration) error {
 	if length <= 0 {
 		return nil
 	}
-	return hands.clock.SleepUntil(hands.ctx, hands.clock.Now().Add(length))
+	target := hands.clock.Now().Add(length)
+	if hands.stopAt != nil && target.After(*hands.stopAt) {
+		hands.markStopped()
+		target = *hands.stopAt
+	}
+	return hands.clock.SleepUntil(hands.ctx, target)
 }
+
+const readyPollTimeout = 250.0
 
 func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if ready == nil {
@@ -235,16 +274,26 @@ func (hands _Hands) AwaitReady(ready *jaml.Expression) error {
 	if !isText {
 		return hands.awaitReadyAnswer(ready)
 	}
-	appeared := make(chan error, 1)
-	go func() {
-		waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(0)}
-		appeared <- hands.stage.app().Locator(selector).First().WaitFor(waited)
-	}()
-	select {
-	case err := <-appeared:
+	app, err := hands.stage.requireApp()
+	if err != nil {
+		return err
+	}
+	waited := playwright.LocatorWaitForOptions{State: playwright.WaitForSelectorStateVisible, Timeout: playwright.Float(readyPollTimeout)}
+	for {
+		if err := hands.ctx.Err(); err != nil {
+			return err
+		}
+		err := app.Locator(selector).First().WaitFor(waited)
+		if err == nil {
+			return nil
+		}
+		if ctxErr := hands.ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if errors.Is(err, playwright.ErrTimeout) {
+			continue
+		}
 		return fault.Wrapf(err, "stage: waiting for %s", selector)
-	case <-hands.ctx.Done():
-		return hands.ctx.Err()
 	}
 }
 
@@ -257,7 +306,10 @@ const readTextAndAddressAsTheyChange = `() => {
 }`
 
 func (hands _Hands) awaitReadyAnswer(ready *jaml.Expression) error {
-	app := hands.stage.app()
+	app, err := hands.stage.requireApp()
+	if err != nil {
+		return err
+	}
 	for {
 		read, err := app.Evaluate(readTextAndAddressAsTheyChange)
 		if isGoingToAnotherPage(err) {

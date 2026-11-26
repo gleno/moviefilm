@@ -20,9 +20,24 @@ type LayerRecord = {
   root: Root;
   component: ComponentType<Shown>;
   shown: Shown;
+  box: Box | null;
   visible: boolean;
   fullStage: boolean;
   zIndex: number;
+  renderError: RenderFailure | null;
+  renderSeq: number;
+};
+type HandoffLayer = {
+  name: string;
+  template: string;
+  shown: Shown;
+  box: Box | null;
+  zIndex: number;
+  visible: boolean;
+};
+type HandoffState = {
+  layers: HandoffLayer[];
+  lastCaptionBox: Box | null;
 };
 type RenderFailure = { layer: string; template: string; message: string };
 type TransitionSpec = {
@@ -99,6 +114,13 @@ function DefaultPointer(props: Shown) {
   );
 }
 
+function hasComponent(name: string, templateModules: TemplateModules): boolean {
+  if (name === "__builtin_pointer__" || name === "__builtin_caption__") return true;
+  const templateModule = templateModules[name];
+  if (!templateModule) return false;
+  return Object.values(templateModule).filter((exported) => typeof exported === "function").length === 1;
+}
+
 function findComponent(name: string, templateModules: TemplateModules): ComponentType<Shown> {
   if (name === "__builtin_pointer__") return DefaultPointer;
   if (name === "__builtin_caption__") return DefaultCaption;
@@ -170,11 +192,16 @@ function unionRenderedBox(root: HTMLElement): Box | null {
 }
 
 function hasOpaqueFill(root: HTMLElement): boolean {
-  const candidates: HTMLElement[] = [root];
-  if (root.firstElementChild instanceof HTMLElement) candidates.push(root.firstElementChild);
-  for (const element of candidates) {
-    const computed = getComputedStyle(element);
-    if (parseAlpha(computed.backgroundColor) >= 0.9) return true;
+  const rootStyle = getComputedStyle(root);
+  const rootOpacity = parseFloat(rootStyle.opacity || "1");
+  if (parseAlpha(rootStyle.backgroundColor) * rootOpacity >= 0.9) return true;
+  const firstChild = Array.from(root.children).find(
+    (child) => !["STYLE", "SCRIPT", "LINK", "META"].includes(child.tagName),
+  );
+  if (firstChild instanceof HTMLElement) {
+    const childStyle = getComputedStyle(firstChild);
+    const childOpacity = parseFloat(childStyle.opacity || "1");
+    if (parseAlpha(childStyle.backgroundColor) * rootOpacity * childOpacity >= 0.9) return true;
   }
   return false;
 }
@@ -261,54 +288,75 @@ function placeElement(element: HTMLElement, box: Box | null) {
   }
 }
 
-export function startStage(initialModules: TemplateModules) {
-  let templateModules = initialModules;
-  document.head.insertAdjacentHTML("beforeend", `<style>${style}</style>`);
+export function startStage(initialModules: TemplateModules, initialHandoff?: HandoffState) {
+  const templateModules = initialModules;
+  let styleTag = document.getElementById("moviefilm-style") as HTMLStyleElement | null;
+  if (!styleTag) {
+    styleTag = document.createElement("style");
+    styleTag.id = "moviefilm-style";
+    document.head.append(styleTag);
+  }
+  styleTag.textContent = style;
 
-  const appLayer = document.createElement("div");
-  appLayer.id = "moviefilm-app";
-  appLayer.className = "moviefilm-layer";
-  appLayer.hidden = true;
-  appLayer.style.zIndex = "20";
-  appLayer.innerHTML = `<iframe name="${appName}"></iframe>`;
-  document.body.append(appLayer);
+  let existingApp = document.getElementById("moviefilm-app") as HTMLDivElement | null;
+  if (!existingApp) {
+    existingApp = document.createElement("div");
+    existingApp.id = "moviefilm-app";
+    existingApp.className = "moviefilm-layer";
+    existingApp.hidden = true;
+    existingApp.style.zIndex = "20";
+    existingApp.innerHTML = `<iframe name="${appName}"></iframe>`;
+    document.body.append(existingApp);
+  }
+  const appLayer = existingApp;
 
-  const curtainLayer = document.createElement("div");
-  curtainLayer.id = "moviefilm-curtain";
-  curtainLayer.className = "moviefilm-layer";
-  curtainLayer.hidden = true;
-  curtainLayer.style.zIndex = "2000";
-  document.body.append(curtainLayer);
+  let existingCurtain = document.getElementById("moviefilm-curtain") as HTMLDivElement | null;
+  if (!existingCurtain) {
+    existingCurtain = document.createElement("div");
+    existingCurtain.id = "moviefilm-curtain";
+    existingCurtain.className = "moviefilm-layer";
+    existingCurtain.hidden = true;
+    existingCurtain.style.zIndex = "2000";
+    document.body.append(existingCurtain);
+  }
+  const curtainLayer = existingCurtain;
 
   let curtainRoot: Root | null = null;
   let curtainTimer: number | null = null;
+  let lastCaptionBox: Box | null = initialHandoff?.lastCaptionBox ?? null;
 
   const layers = new Map<string, LayerRecord>();
-  const renderFailures: RenderFailure[] = [];
-
-  function recordFailure(failure: RenderFailure) {
-    renderFailures.push(failure);
-  }
 
   function renderRecord(record: LayerRecord) {
+    record.renderSeq += 1;
+    record.renderError = null;
     const child = createElement(record.component, record.shown);
     const wrapped = createElement(
       LayerBoundary,
-      { layer: record.name, template: record.template, onError: recordFailure, key: `${record.template}-${record.name}` },
+      {
+        layer: record.name,
+        template: record.template,
+        onError: (failure: RenderFailure) => {
+          record.renderError = failure;
+        },
+        key: `${record.template}-${record.name}-${record.renderSeq}`,
+      },
       child,
     );
     flushSync(() => record.root.render(wrapped));
   }
 
   function mountLayer(name: string, template: string, shown: Shown, box: Box | null | undefined, zIndex: number): Promise<void> {
+    const resolvedBox = box ?? null;
     const existing = layers.get(name);
     if (existing && existing.template === template) {
       existing.shown = shown;
+      existing.box = resolvedBox;
       existing.visible = true;
-      existing.fullStage = box == null;
+      existing.fullStage = resolvedBox == null;
       existing.zIndex = zIndex;
       existing.element.style.zIndex = String(zIndex);
-      placeElement(existing.element, box ?? null);
+      placeElement(existing.element, resolvedBox);
       existing.element.hidden = false;
       renderRecord(existing);
       return afterPaint();
@@ -320,7 +368,7 @@ export function startStage(initialModules: TemplateModules) {
     element.className = "moviefilm-layer";
     element.dataset.moviefilmLayer = name;
     element.style.zIndex = String(zIndex);
-    placeElement(element, box ?? null);
+    placeElement(element, resolvedBox);
     document.body.append(element);
     const root = createRoot(element);
     const record: LayerRecord = {
@@ -330,9 +378,12 @@ export function startStage(initialModules: TemplateModules) {
       root,
       component,
       shown,
+      box: resolvedBox,
       visible: true,
-      fullStage: box == null,
+      fullStage: resolvedBox == null,
       zIndex,
+      renderError: null,
+      renderSeq: 0,
     };
     layers.set(name, record);
     renderRecord(record);
@@ -344,6 +395,7 @@ export function startStage(initialModules: TemplateModules) {
     if (!record) return Promise.resolve();
     record.shown = shown;
     if (box != null) {
+      record.box = box;
       record.fullStage = false;
       placeElement(record.element, box);
     }
@@ -369,6 +421,7 @@ export function startStage(initialModules: TemplateModules) {
   }
 
   function clearLayers(keepNames: string[]) {
+    lastCaptionBox = null;
     const kept = new Set(keepNames);
     for (const name of Array.from(layers.keys())) {
       if (!kept.has(name)) unmountLayer(name);
@@ -420,30 +473,50 @@ export function startStage(initialModules: TemplateModules) {
       return Promise.resolve();
     }
     const template = templateName || "__builtin_caption__";
-    return mountLayer("__caption__", template, { args: { text }, state: "", text }, null, 1800);
+    return mountLayer("__caption__", template, { args: { text }, state: "", text }, null, 1800).then(() => {
+      const captionRecord = layers.get("__caption__");
+      if (captionRecord?.visible) {
+        const measured = unionRenderedBox(captionRecord.element);
+        if (measured) lastCaptionBox = measured;
+      }
+    });
   }
 
   function drawCurtain(picture: string, spec: TransitionSpec): Promise<void> {
     dropCurtain();
     if (!picture || !spec || spec.kind === "cut") return Promise.resolve();
     if (spec.template) {
-      const component = findComponent(spec.template, templateModules);
-      curtainLayer.hidden = false;
-      curtainRoot = createRoot(curtainLayer);
-      const shown: Shown = {
-        args: spec.args ?? {},
-        state: "",
-        previous: picture,
-        duration: spec.duration,
-      };
-      flushSync(() => curtainRoot!.render(createElement(component, shown)));
-      return afterPaint();
+      try {
+        const component = findComponent(spec.template, templateModules);
+        curtainLayer.hidden = false;
+        curtainRoot = createRoot(curtainLayer);
+        const shown: Shown = {
+          args: spec.args ?? {},
+          state: "",
+          previous: picture,
+          duration: spec.duration,
+        };
+        flushSync(() => curtainRoot!.render(createElement(component, shown)));
+        return afterPaint().catch((err) => {
+          dropCurtain();
+          throw err;
+        });
+      } catch (err) {
+        dropCurtain();
+        throw err;
+      }
     }
     const drawn = new Image();
     drawn.src = picture;
     curtainLayer.replaceChildren(drawn);
     curtainLayer.hidden = false;
-    return drawn.decode().then(afterPaint);
+    return drawn
+      .decode()
+      .then(afterPaint)
+      .catch((err) => {
+        dropCurtain();
+        throw err;
+      });
   }
 
   function liftCurtain(spec: TransitionSpec) {
@@ -496,17 +569,23 @@ export function startStage(initialModules: TemplateModules) {
     curtainLayer.hidden = true;
   }
 
-  function updateTemplates(nextModules: TemplateModules) {
-    templateModules = nextModules;
+  function handoff(): HandoffState {
+    const snapshot: HandoffLayer[] = [];
     for (const record of layers.values()) {
-      if (record.template.startsWith("__builtin_")) continue;
-      record.component = findComponent(record.template, templateModules);
-      if (record.visible) renderRecord(record);
+      snapshot.push({
+        name: record.name,
+        template: record.template,
+        shown: record.shown,
+        box: record.box,
+        zIndex: record.zIndex,
+        visible: record.visible,
+      });
+      record.root.unmount();
+      record.element.remove();
     }
-  }
-
-  function takeRenderFailures(): RenderFailure[] {
-    return renderFailures.splice(0, renderFailures.length);
+    layers.clear();
+    dropCurtain();
+    return { layers: snapshot, lastCaptionBox };
   }
 
   function audit(): unknown {
@@ -515,21 +594,24 @@ export function startStage(initialModules: TemplateModules) {
     const warnings: Array<{ severity: string; code: string; layer: string; detail: string }> = [];
     const layerSummaries: Array<Record<string, unknown>> = [];
 
-    for (const failure of takeRenderFailures()) {
-      hardErrors.push({
-        severity: "error",
-        code: "render-error",
-        layer: failure.layer,
-        detail: `template ${failure.template} threw: ${failure.message}`,
-      });
+    for (const record of layers.values()) {
+      if (record.renderError) {
+        hardErrors.push({
+          severity: "error",
+          code: "render-error",
+          layer: record.renderError.layer,
+          detail: `template ${record.renderError.template} threw: ${record.renderError.message}`,
+        });
+      }
     }
 
     const captionRecord = layers.get("__caption__");
     let captionBox: Box | null = null;
     if (captionRecord?.visible) {
-      const span = captionRecord.element.querySelector("span");
-      if (span) captionBox = boxOf(span);
+      captionBox = unionRenderedBox(captionRecord.element);
+      if (captionBox) lastCaptionBox = captionBox;
     }
+    const effectiveCaptionBox = captionBox ?? lastCaptionBox;
 
     const visibleStack: Array<{ name: string; zIndex: number; box: Box; opaque: boolean }> = [];
     if (!appLayer.hidden) {
@@ -633,12 +715,12 @@ export function startStage(initialModules: TemplateModules) {
           hardErrors.push({ severity: "error", code: "broken-image", layer: record.name, detail: `image ${img.src} failed to load (naturalWidth=0)` });
         }
       }
-      if (!record.fullStage && captionBox && rectIntersectionArea(checkBox, captionBox) > 0) {
+      if (!record.fullStage && effectiveCaptionBox && rectIntersectionArea(checkBox, effectiveCaptionBox) > 0) {
         warnings.push({
           severity: "warn",
           code: "caption-overlap",
           layer: record.name,
-          detail: `intersects active caption box [${Math.round(captionBox.x)},${Math.round(captionBox.y)},${Math.round(captionBox.width)}x${Math.round(captionBox.height)}]`,
+          detail: `intersects active caption box [${Math.round(effectiveCaptionBox.x)},${Math.round(effectiveCaptionBox.y)},${Math.round(effectiveCaptionBox.width)}x${Math.round(effectiveCaptionBox.height)}]`,
         });
       }
 
@@ -692,12 +774,49 @@ export function startStage(initialModules: TemplateModules) {
       drawCurtain,
       liftCurtain,
       dropCurtain,
-      updateTemplates,
-      takeRenderFailures,
+      handoff,
       audit,
       afterPaint,
       inspect,
       inspectSource,
     },
   });
+
+  if (initialHandoff?.layers) {
+    for (const item of initialHandoff.layers) {
+      if (!hasComponent(item.template, templateModules)) continue;
+      const component = findComponent(item.template, templateModules);
+      const element = document.createElement("div");
+      element.id = `moviefilm-layer-${item.name}`;
+      element.className = "moviefilm-layer";
+      element.dataset.moviefilmLayer = item.name;
+      element.style.zIndex = String(item.zIndex);
+      placeElement(element, item.box);
+      element.hidden = !item.visible;
+      document.body.append(element);
+      const root = createRoot(element);
+      const record: LayerRecord = {
+        name: item.name,
+        template: item.template,
+        element,
+        root,
+        component,
+        shown: item.shown,
+        box: item.box,
+        visible: item.visible,
+        fullStage: item.box == null,
+        zIndex: item.zIndex,
+        renderError: null,
+        renderSeq: 0,
+      };
+      layers.set(item.name, record);
+      if (item.visible) {
+        renderRecord(record);
+        if (item.name === "__caption__") {
+          const measured = unionRenderedBox(element);
+          if (measured) lastCaptionBox = measured;
+        }
+      }
+    }
+  }
 }
