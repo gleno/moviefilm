@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -42,7 +43,10 @@ const usage = `usage:
   moviefilm film [--only RANGE] [-o PATH] [--draft] [--density F] [--fps N] [--voices live|cached|silent] [--rehearse] [--strict] [--max-characters N] [--max-sound DUR] [--max-run DUR] [--studio URL] [--standalone] script.jaml
   moviefilm studio [--open] [--port N] [--voices live|cached|silent] [--rehearse] [--max-characters N] [--max-sound DUR] [-o PATH] script.jaml`
 
-const studioPort = 7700
+const (
+	studioPort        = 7700
+	shortestShotEvery = 100 * time.Millisecond
+)
 
 func main() {
 	log.SetFlags(0)
@@ -97,15 +101,15 @@ func (voicing *_Voicing) declare(flags *flag.FlagSet, defaultVoices string) {
 }
 
 func (voicing _Voicing) mode() (string, error) {
-	mode := voicing.voices
-	if voicing.rehearse {
-		mode = "cached"
-	}
-	switch mode {
+	switch voicing.voices {
 	case "live", "cached", "silent":
-		return mode, nil
+	default:
+		return "", fault.Errorf("invalid --voices %q: expected live, cached, or silent", voicing.voices)
 	}
-	return "", fault.Errorf("invalid --voices %q: expected live, cached, or silent", mode)
+	if voicing.rehearse {
+		return "cached", nil
+	}
+	return voicing.voices, nil
 }
 
 func (voicing _Voicing) provider() (func(context.Context, script.Script) context.Context, error) {
@@ -179,6 +183,26 @@ func takeShot(ctx context.Context, arguments []string) error {
 	}
 	scriptPath := flags.Arg(0)
 
+	visited := map[string]bool{}
+	flags.Visit(func(flagItem *flag.Flag) { visited[flagItem.Name] = true })
+
+	modeCount := 0
+	if *atFlag != "" {
+		modeCount++
+	}
+	if *onlyFlag != "" {
+		modeCount++
+	}
+	if *templateFlag != "" {
+		modeCount++
+	}
+	if modeCount > 1 {
+		return fault.Errorf("choose at most one of --at, --only, or --template")
+	}
+	if *onlyFlag != "" && *everyFlag < shortestShotEvery {
+		return fault.Errorf("invalid --every %s: must be at least %s", *everyFlag, shortestShotEvery)
+	}
+
 	var templateArgs map[string]any
 	if *argsFlag != "" {
 		if err := json.Unmarshal([]byte(*argsFlag), &templateArgs); err != nil {
@@ -186,17 +210,59 @@ func takeShot(ctx context.Context, arguments []string) error {
 		}
 	}
 
-	if studioUrl := resolveStudioUrl(ctx, scriptPath, *studioFlag, *standaloneFlag); studioUrl != "" {
+	requestedVoices, err := voicing.mode()
+	if err != nil {
+		return err
+	}
+
+	hasCustomBudget := visited["max-characters"] || visited["max-sound"]
+	studioUrl, err := resolveStudioUrl(ctx, scriptPath, *studioFlag, *standaloneFlag, requestedVoices, hasCustomBudget)
+	if err != nil {
+		return err
+	}
+	if studioUrl != "" {
+		everyText := ""
+		if *onlyFlag != "" {
+			everyText = everyFlag.String()
+		}
 		return proxyShot(ctx, studioUrl, scriptPath, studio.ShotRequest{
 			At:       *atFlag,
 			Only:     *onlyFlag,
-			Every:    everyFlag.String(),
+			Every:    everyText,
 			Template: *templateFlag,
 			Size:     *sizeFlag,
 			State:    *stateFlag,
 			Args:     templateArgs,
 			Strict:   *strictFlag,
 		}, *outputFlag, *strictFlag)
+	}
+
+	var chosenRange script.Range
+	var chosenPoint script.Point
+	switch {
+	case *templateFlag != "":
+	case *onlyFlag != "":
+		parsedRange, err := script.ParseRange(*onlyFlag)
+		if err != nil {
+			return err
+		}
+		if rangeUsesHere(parsedRange) {
+			return fault.Errorf("%q references \"here\", which requires a running studio", *onlyFlag)
+		}
+		chosenRange = parsedRange
+	default:
+		atWritten := *atFlag
+		if atWritten == "" {
+			atWritten = "start"
+		}
+		parsedPoint, err := script.ParsePoint(atWritten)
+		if err != nil {
+			return err
+		}
+		if pointUsesHere(parsedPoint) {
+			return fault.Errorf("%q references \"here\", which requires a running studio", atWritten)
+		}
+		chosenPoint = parsedPoint
 	}
 
 	provideVoices, err := voicing.provider()
@@ -212,6 +278,8 @@ func takeShot(ctx context.Context, arguments []string) error {
 	var jpegBytes []byte
 	var report stage.AuditReport
 	label := "start"
+	atLabel := ""
+	rangeLabel := ""
 
 	switch {
 	case *templateFlag != "":
@@ -249,11 +317,8 @@ func takeShot(ctx context.Context, arguments []string) error {
 
 	case *onlyFlag != "":
 		label = "strip-" + sanitizeName(*onlyFlag)
-		chosen, err := script.ParseRange(*onlyFlag)
-		if err != nil {
-			return err
-		}
-		plannedRange, err := film.PlanRange(ctx, &chosen)
+		rangeLabel = *onlyFlag
+		plannedRange, err := film.PlanRange(ctx, &chosenRange)
 		if err != nil {
 			return err
 		}
@@ -283,15 +348,12 @@ func takeShot(ctx context.Context, arguments []string) error {
 			atWritten = "start"
 		}
 		label = sanitizeName(atWritten)
-		point, err := script.ParsePoint(atWritten)
-		if err != nil {
-			return err
-		}
+		atLabel = *atFlag
 		allScenes, err := film.Plan(ctx)
 		if err != nil {
 			return err
 		}
-		located, err := film.LocatePoint(allScenes, point)
+		located, err := film.LocatePoint(allScenes, chosenPoint)
 		if err != nil {
 			return err
 		}
@@ -322,51 +384,66 @@ func takeShot(ctx context.Context, arguments []string) error {
 	if outputPath == "" {
 		outputPath = filepath.Join(loaded.Workshop(), "shots", label+".jpg")
 	}
-	return finishShot(outputPath, *atFlag, *onlyFlag, jpegBytes, report, *strictFlag)
+	return finishShot(outputPath, atLabel, rangeLabel, jpegBytes, report, *strictFlag)
 }
 
-func proxyShot(ctx context.Context, studioUrl string, scriptPath string, req studio.ShotRequest, outputPath string, strict bool) error {
-	payload, err := json.Marshal(req)
+func proxyShot(ctx context.Context, studioUrl string, scriptPath string, request studio.ShotRequest, outputPath string, strict bool) error {
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, studioUrl+"/shot", bytes.NewReader(payload))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, studioUrl+"/shot", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(httpReq)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(httpRequest)
 	if err != nil {
 		return fault.Wrap(err, "calling studio /shot")
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK {
 		return fault.Errorf("studio /shot: %s", strings.TrimSpace(string(body)))
 	}
+	header := response.Header.Get("X-Moviefilm-Report")
+	if header == "" {
+		return fault.Errorf("studio /shot: missing X-Moviefilm-Report header")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(header)
+	if err != nil {
+		return fault.Wrap(err, "studio /shot: decoding X-Moviefilm-Report header")
+	}
 	var report stage.AuditReport
-	if header := resp.Header.Get("X-Moviefilm-Report"); header != "" {
-		if decoded, err := base64.StdEncoding.DecodeString(header); err == nil {
-			json.Unmarshal(decoded, &report)
-		}
+	if err := json.Unmarshal(decoded, &report); err != nil {
+		return fault.Wrap(err, "studio /shot: parsing X-Moviefilm-Report header")
 	}
 	if outputPath == "" {
-		abs, _ := filepath.Abs(scriptPath)
+		absoluteScript, _ := filepath.Abs(scriptPath)
 		label := "shot"
 		switch {
-		case req.Template != "":
-			label = "template-" + req.Template
-		case req.Only != "":
-			label = "strip-" + sanitizeName(req.Only)
-		case req.At != "":
-			label = sanitizeName(req.At)
+		case request.Template != "":
+			label = "template-" + request.Template
+		case request.Only != "":
+			label = "strip-" + sanitizeName(request.Only)
+		case request.At != "":
+			label = sanitizeName(request.At)
 		}
-		outputPath = filepath.Join(filepath.Dir(abs), ".moviefilm", "shots", label+".jpg")
+		outputPath = filepath.Join(filepath.Dir(absoluteScript), ".moviefilm", "shots", label+".jpg")
 	}
-	return finishShot(outputPath, req.At, req.Only, body, report, strict)
+	atLabel := ""
+	rangeLabel := ""
+	switch {
+	case request.Template != "":
+	case request.Only != "":
+		rangeLabel = request.Only
+	default:
+		atLabel = request.At
+	}
+	return finishShot(outputPath, atLabel, rangeLabel, body, report, strict)
 }
 
 func finishShot(outputPath string, at string, rangeText string, jpegBytes []byte, report stage.AuditReport, strict bool) error {
@@ -431,7 +508,14 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	scriptPath := flags.Arg(0)
 
 	visited := map[string]bool{}
-	flags.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	flags.Visit(func(flagItem *flag.Flag) { visited[flagItem.Name] = true })
+
+	if visited["fps"] && *fpsFlag <= 0 {
+		return fault.Errorf("invalid --fps %d: expected a positive integer", *fpsFlag)
+	}
+	if visited["density"] && (math.IsNaN(*densityFlag) || math.IsInf(*densityFlag, 0) || *densityFlag <= 0) {
+		return fault.Errorf("invalid --density %g: expected a positive number", *densityFlag)
+	}
 
 	fps := *fpsFlag
 	density := *densityFlag
@@ -447,17 +531,47 @@ func makeFilm(ctx context.Context, arguments []string) error {
 		}
 	}
 
+	requestedVoices, err := voicing.mode()
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, *maxRun)
 	defer cancel()
 
-	if studioUrl := resolveStudioUrl(ctx, scriptPath, *studioFlag, *standaloneFlag); studioUrl != "" {
+	hasCustomBudget := visited["max-characters"] || visited["max-sound"]
+	studioUrl, err := resolveStudioUrl(ctx, scriptPath, *studioFlag, *standaloneFlag, requestedVoices, hasCustomBudget)
+	if err != nil {
+		return err
+	}
+	if studioUrl != "" {
+		outputPath := *outputFlag
+		if outputPath != "" {
+			absoluteOutput, err := filepath.Abs(outputPath)
+			if err != nil {
+				return fault.Wrap(err, "resolving output path")
+			}
+			outputPath = absoluteOutput
+		}
 		return proxyFilm(ctx, studioUrl, studio.FilmRequest{
 			Only:    *onlyFlag,
-			Output:  *outputFlag,
+			Output:  outputPath,
 			Fps:     fps,
 			Density: density,
 			Strict:  *strictFlag,
 		})
+	}
+
+	var chosen *script.Range
+	if *onlyFlag != "" {
+		parsed, err := script.ParseRange(*onlyFlag)
+		if err != nil {
+			return err
+		}
+		if rangeUsesHere(parsed) {
+			return fault.Errorf("%q references \"here\", which requires a running studio", *onlyFlag)
+		}
+		chosen = &parsed
 	}
 
 	provideVoices, err := voicing.provider()
@@ -485,14 +599,6 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	}
 
 	ctx = ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()))
-	var chosen *script.Range
-	if *onlyFlag != "" {
-		parsed, err := script.ParseRange(*onlyFlag)
-		if err != nil {
-			return err
-		}
-		chosen = &parsed
-	}
 	plannedRange, err := film.PlanRange(ctx, chosen)
 	if err != nil {
 		return err
@@ -528,32 +634,36 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	return nil
 }
 
-func proxyFilm(ctx context.Context, studioUrl string, req studio.FilmRequest) error {
-	payload, err := json.Marshal(req)
+func proxyFilm(ctx context.Context, studioUrl string, request studio.FilmRequest) error {
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, studioUrl+"/film", bytes.NewReader(payload))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, studioUrl+"/film", bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(httpReq)
+	httpRequest.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(httpRequest)
 	if err != nil {
 		return fault.Wrap(err, "calling studio /film")
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
+	if response.StatusCode != http.StatusOK {
 		return fault.Errorf("studio /film: %s", strings.TrimSpace(string(body)))
 	}
 	var filmed studio.Filmed
-	if err := json.Unmarshal(body, &filmed); err == nil && filmed.Path != "" {
-		log.Printf("wrote %s", filmed.Path)
+	if err := json.Unmarshal(body, &filmed); err != nil {
+		return fault.Wrap(err, "studio /film: parsing response")
 	}
+	if filmed.Path == "" {
+		return fault.Errorf("studio /film: response missing output path")
+	}
+	log.Printf("wrote %s", filmed.Path)
 	return nil
 }
 
@@ -566,6 +676,10 @@ func runStudio(ctx context.Context, arguments []string) error {
 	outputFlag := flags.String("o", "", "default output MP4 path for /assemble and /film")
 	if err := flags.Parse(arguments); err != nil || flags.NArg() != 1 {
 		return fault.Errorf("%s", usage)
+	}
+	mode, err := voicing.mode()
+	if err != nil {
+		return err
 	}
 	provideVoices, err := voicing.provider()
 	if err != nil {
@@ -587,6 +701,7 @@ func runStudio(ctx context.Context, arguments []string) error {
 	opened, err := studio.Open(ctx, studio.Opening{
 		ScriptPath: scriptPath,
 		OutputPath: *outputFlag,
+		Voices:     mode,
 		Provide: func(ctx context.Context, loaded script.Script) context.Context {
 			return ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()))
 		},
@@ -606,7 +721,7 @@ func runStudio(ctx context.Context, arguments []string) error {
 	go func() {
 		served <- server.Serve(listener)
 	}()
-	removeLock, err := studio.WriteLock(scriptPath, address)
+	removeLock, err := studio.WriteLockWithVoices(scriptPath, address, mode)
 	if err != nil {
 		server.Close()
 		<-served
@@ -623,17 +738,72 @@ func runStudio(ctx context.Context, arguments []string) error {
 	return nil
 }
 
-func resolveStudioUrl(ctx context.Context, scriptPath string, explicit string, standalone bool) string {
+func resolveStudioUrl(ctx context.Context, scriptPath string, explicit string, standalone bool, requestedVoices string, hasCustomBudget bool) (string, error) {
 	if standalone {
-		return ""
+		return "", nil
 	}
 	if explicit != "" {
-		return strings.TrimRight(explicit, "/")
+		studioUrl := strings.TrimRight(explicit, "/")
+		studioVoices, found := probeStudioVoices(ctx, studioUrl)
+		if found && studioVoices != requestedVoices {
+			return "", fault.Errorf("studio %s uses --voices=%s, requested --voices=%s (pass --standalone or restart studio)", studioUrl, studioVoices, requestedVoices)
+		}
+		return studioUrl, nil
 	}
-	if found, ok := studio.FindLiveStudio(ctx, scriptPath); ok {
-		return strings.TrimRight(found, "/")
+	info, ok := studio.FindLiveStudioInfo(ctx, scriptPath)
+	if !ok {
+		return "", nil
 	}
-	return ""
+	studioUrl := strings.TrimRight(info.Url, "/")
+	if hasCustomBudget {
+		log.Printf("ignoring studio %s: custom budget flags require standalone mode", studioUrl)
+		return "", nil
+	}
+	if info.Voices != requestedVoices {
+		log.Printf("ignoring studio %s: voice mode mismatch (studio=%q, requested=%q)", studioUrl, info.Voices, requestedVoices)
+		return "", nil
+	}
+	return studioUrl, nil
+}
+
+func probeStudioVoices(ctx context.Context, studioUrl string) (string, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, studioUrl+"/health", nil)
+	if err != nil {
+		return "", false
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return "", false
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	io.Copy(io.Discard, response.Body)
+	if err != nil || response.StatusCode != http.StatusOK {
+		return "", false
+	}
+	var health struct {
+		Voices string `json:"voices"`
+	}
+	if err := json.Unmarshal(body, &health); err != nil || health.Voices == "" {
+		return "", false
+	}
+	return health.Voices, true
+}
+
+func pointUsesHere(point script.Point) bool {
+	return point.HasAnchor && point.Anchor == "here"
+}
+
+func rangeUsesHere(chosen script.Range) bool {
+	if chosen.From != nil && pointUsesHere(*chosen.From) {
+		return true
+	}
+	if chosen.To != nil && pointUsesHere(*chosen.To) {
+		return true
+	}
+	return chosen.Scene == "here"
 }
 
 func sanitizeName(label string) string {
