@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -44,7 +45,8 @@ func newServeTestStudio(test *testing.T) (*Studio, http.Handler) {
 		ctx: test.Context(),
 		loaded: script.Script{
 			Moviefilm: script.Moviefilm{
-				Size: script.Size{Width: 640, Height: 360},
+				Size:            script.Size{Width: 640, Height: 360},
+				FramesPerSecond: 30,
 			},
 		},
 		plannedScenes: []film.PlannedScene{
@@ -136,6 +138,32 @@ func TestServeHttpValidatesInspectIn(test *testing.T) {
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusUnprocessableEntity {
 		test.Fatalf("POST /inspect with invalid in returned %d (%q), expected 422", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestServeHttpFilmRejectsNegativeAndNonFiniteFpsAndDensity(test *testing.T) {
+	studio, handler := newServeTestStudio(test)
+
+	for _, payload := range []struct {
+		body string
+		want string
+	}{
+		{body: `{"fps": -15}`, want: "fps"},
+		{body: `{"density": -1}`, want: "density"},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/film", strings.NewReader(payload.body))
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusUnprocessableEntity || !strings.Contains(recorder.Body.String(), payload.want) {
+			test.Fatalf("POST /film %s returned %d (%q), expected 422 mentioning %q", payload.body, recorder.Code, recorder.Body.String(), payload.want)
+		}
+	}
+
+	for _, badDensity := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := studio.Film(test.Context(), FilmRequest{Density: badDensity}); err == nil {
+			test.Fatalf("Film with density=%v succeeded, expected validation error", badDensity)
+		}
 	}
 }
 

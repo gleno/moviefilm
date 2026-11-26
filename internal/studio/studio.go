@@ -140,26 +140,39 @@ type Question struct {
 
 func (studio *Studio) Inspect(ctx context.Context, question Question) (any, error) {
 	return take(studio.session, func(session *_Session) (any, error) {
-		if err := session.awaitStillness(ctx); err != nil {
-			return nil, err
-		}
-		if question.Expression != "" {
-			result, err := session.stage.Evaluate(question.Side, question.Expression)
-			if err != nil {
-				return nil, err
+		var answer any
+		err := session.withStillStage(ctx, func() error {
+			if question.Expression != "" {
+				result, evalErr := session.stage.Evaluate(question.Side, question.Expression)
+				if evalErr != nil {
+					return evalErr
+				}
+				answer = map[string]any{"result": result}
+				return nil
 			}
-			return map[string]any{"result": result}, nil
-		}
-		return session.stage.Inspect(question.Side, question.Selector)
+			var inspectErr error
+			answer, inspectErr = session.stage.Inspect(question.Side, question.Selector)
+			return inspectErr
+		})
+		return answer, err
 	})
 }
 
 func (studio *Studio) Audit(ctx context.Context) (stage.AuditReport, error) {
 	return take(studio.session, func(session *_Session) (stage.AuditReport, error) {
-		if err := session.awaitStillness(ctx); err != nil {
-			return stage.AuditReport{}, err
-		}
-		return session.stage.Audit()
+		var report stage.AuditReport
+		err := session.withStillStage(ctx, func() error {
+			var auditErr error
+			report, auditErr = session.stage.Audit()
+			return auditErr
+		})
+		return report, err
+	})
+}
+
+func (studio *Studio) PeekAudit(ctx context.Context) (stage.AuditReport, error) {
+	return take(studio.session, func(session *_Session) (stage.AuditReport, error) {
+		return session.peekAudit(ctx)
 	})
 }
 

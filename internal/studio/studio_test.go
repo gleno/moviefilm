@@ -463,3 +463,120 @@ func TestStudioLockDiscoveryFindsLiveServerAndCleansStaleLocks(test *testing.T) 
 	}
 	cleanup()
 }
+
+func TestStudioStateAndActUsePeekAuditSoShotStrictStillReportsConsoleAndPageErrors(test *testing.T) {
+	const boomPage = `<!doctype html><meta charset="utf-8"><button id="boom" style="position:absolute;left:100px;top:100px;width:100px;height:40px">boom</button><script>
+document.getElementById("boom").addEventListener("click", () => {
+  console.error("act-boom");
+  setTimeout(() => { throw new Error("async-boom"); }, 30);
+});
+</script>`
+	const boomScript = `
+config:
+  app: %s
+
+voices:
+  mascot: {provider: silent, model: none, id: none, default: true}
+
+moviefilm:
+  size: {width: 640, height: 360}
+  fps: 30
+  captions: {burn: false, file: false}
+  scenes:
+    - id: boom_scene
+      layers:
+        - name: app
+          browser:
+            url: ${config.app}
+            ready: "#boom"
+      steps:
+        - say: "Ready."
+`
+	app := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "text/html")
+		io.WriteString(response, boomPage)
+	}))
+	test.Cleanup(app.Close)
+	work := test.TempDir()
+	path := filepath.Join(work, "script.jaml")
+	writeStudioFile(test, path, fmt.Sprintf(boomScript, app.URL))
+
+	ctx, cancel := context.WithTimeout(test.Context(), 2*time.Minute)
+	test.Cleanup(cancel)
+	opened, err := Open(ctx, Opening{ScriptPath: path, Provide: func(ctx context.Context, loaded script.Script) context.Context {
+		return ioc.WithProvided(ctx, loaded,
+			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
+			ioc.As[sound.Synthesizer](sound.Silent{}),
+			ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()),
+		)
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { opened.Close() })
+	if problem := opened.State().Problem; problem != "" {
+		test.Fatal(problem)
+	}
+	opened.Settle(ctx)
+
+	handler, err := opened.Handler()
+	if err != nil {
+		test.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	test.Cleanup(server.Close)
+
+	actResp, err := http.Post(server.URL+"/act", "application/json", strings.NewReader(`{"do":"{click: '#boom'}"}`))
+	if err != nil || actResp.StatusCode != http.StatusOK {
+		test.Fatalf("POST /act failed: %v %v", actResp, err)
+	}
+	actResp.Body.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		peeked, peekErr := opened.PeekAudit(ctx)
+		if peekErr != nil {
+			test.Fatal(peekErr)
+		}
+		if len(peeked.ConsoleErrors) > 0 && len(peeked.PageErrors) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			test.Fatalf("timed out waiting for console and page errors; peeked=%+v", peeked)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	stateResp, err := http.Get(server.URL + "/state")
+	if err != nil || stateResp.StatusCode != http.StatusOK {
+		test.Fatalf("GET /state failed: %v %v", stateResp, err)
+	}
+	stateResp.Body.Close()
+
+	shotResp, err := http.Post(server.URL+"/shot", "application/json", strings.NewReader(`{"at":"here","strict":true}`))
+	if err != nil || shotResp.StatusCode != http.StatusOK {
+		test.Fatalf("POST /shot failed: %v %v", shotResp, err)
+	}
+	reportHeader := shotResp.Header.Get("X-Moviefilm-Report")
+	shotResp.Body.Close()
+
+	decodedReport, err := base64.StdEncoding.DecodeString(reportHeader)
+	if err != nil {
+		test.Fatalf("invalid X-Moviefilm-Report header: %v", err)
+	}
+	var report stage.AuditReport
+	if err := json.Unmarshal(decodedReport, &report); err != nil {
+		test.Fatalf("decoding X-Moviefilm-Report: %v", err)
+	}
+	hasConsole := slices.ContainsFunc(report.ConsoleErrors, func(line string) bool { return strings.Contains(line, "act-boom") })
+	hasPage := slices.ContainsFunc(report.PageErrors, func(line string) bool { return strings.Contains(line, "async-boom") })
+	if !hasConsole || !hasPage {
+		test.Fatalf("POST /shot after /act and /state lost errors: console=%v page=%v", report.ConsoleErrors, report.PageErrors)
+	}
+	if report.HardError() == nil {
+		test.Fatalf("expected HardError() != nil for uncaught page error, got nil (report=%+v)", report)
+	}
+	if report.WarningError() == nil {
+		test.Fatalf("expected WarningError() != nil for console.error, got nil (report=%+v)", report)
+	}
+}

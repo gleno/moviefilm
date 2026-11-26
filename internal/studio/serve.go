@@ -272,7 +272,7 @@ func (studio *Studio) answerState(act func(http.ResponseWriter, *http.Request) e
 		state := studio.State()
 		if state.Status != loadingStatus && state.Status != brokenStatus && state.Status != filmingStatus && state.Status != playingStatus {
 			state.Console = studio.Console()
-			if report, err := studio.Audit(request.Context()); err == nil {
+			if report, err := studio.PeekAudit(request.Context()); err == nil {
 				state.Layers = report.Layers
 				state.Diagnostics = report.Diagnostics
 			}

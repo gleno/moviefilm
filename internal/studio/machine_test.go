@@ -678,6 +678,7 @@ func TestSessionCommandContextBridgesCallerAndShowParentCancellation(test *testi
 func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *testing.T) {
 	situation := newSituation()
 	show := &_Show{
+		ctx:           test.Context(),
 		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
 		beats:         [][]film.Position{{{}}},
 	}
@@ -709,6 +710,9 @@ func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *test
 	if _, err := studio.Audit(cancelled); !errors.Is(err, context.Canceled) {
 		test.Fatalf("Audit expected context.Canceled, got %v", err)
 	}
+	if _, err := studio.PeekAudit(cancelled); !errors.Is(err, context.Canceled) {
+		test.Fatalf("PeekAudit expected context.Canceled, got %v", err)
+	}
 	if _, err := studio.Shot(cancelled, ShotRequest{}); !errors.Is(err, context.Canceled) {
 		test.Fatalf("Shot expected context.Canceled, got %v", err)
 	}
@@ -721,6 +725,7 @@ func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *test
 func TestSessionShootRejectsOffsetOnHere(test *testing.T) {
 	situation := newSituation()
 	show := &_Show{
+		ctx:           test.Context(),
 		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
 		beats:         [][]film.Position{{{}}},
 	}
@@ -734,6 +739,31 @@ func TestSessionShootRejectsOffsetOnHere(test *testing.T) {
 	_, err := session.shoot(test.Context(), ShotRequest{At: "here+1s"})
 	if err == nil || !strings.Contains(err.Error(), "offset") {
 		test.Fatalf("expected clear offset error for here+1s, got %v", err)
+	}
+}
+
+func TestSessionGotoRejectsOffsetOnHere(test *testing.T) {
+	situation := newSituation()
+	show := &_Show{
+		ctx:           test.Context(),
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	situation.enter(_Showing{_Place: _Place{show: show}})
+	session := &_Session{
+		root:      test.Context(),
+		clock:     newPausedClock(),
+		situation: situation,
+	}
+
+	for _, address := range []string{"here-1s", "here+1s"} {
+		err := session.gotoAddress(test.Context(), address, false)
+		if err == nil || !strings.Contains(err.Error(), "offset") {
+			test.Fatalf("gotoAddress(%q) expected clear offset error, got %v", address, err)
+		}
+		if state := situation.state(); state.Status != showingStatus {
+			test.Fatalf("gotoAddress(%q) mutated phase to %+v", address, state)
+		}
 	}
 }
 
@@ -1021,5 +1051,313 @@ func TestRunFollowStretchStartedAddsStartPointOffsetToSkippedAudioAndBedEnd(test
 
 	if nextSceneVoice.Kind != voiceEvent || nextSceneVoice.Offset != 0 {
 		test.Fatalf("subsequent scene should not add startPoint.Offset, got %+v", nextSceneVoice)
+	}
+}
+
+func TestSessionGotoRefusesInitialLoadFailureSetupCrashBrokenReloadAndCancelledShow(test *testing.T) {
+	initialSituation := newSituation()
+	initialSession := &_Session{
+		opening:      Opening{ScriptPath: filepath.Join(test.TempDir(), "missing.jaml")},
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    initialSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	initialSession.reload()
+	if err := initialSession.gotoAddress(test.Context(), "0", false); err == nil {
+		test.Fatal("expected gotoAddress after initial load failure to return an error")
+	}
+	if state := initialSituation.state(); state.Status != brokenStatus || state.Problem == "" {
+		test.Fatalf("gotoAddress after initial load failure clobbered broken state: %+v", state)
+	}
+
+	root, cancelRoot := context.WithCancel(test.Context())
+	defer cancelRoot()
+	showRoot, cancelShows := context.WithCancelCause(root)
+	crashedShow := &_Show{
+		ctx:           showRoot,
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	crashSituation := newSituation()
+	crashSession := &_Session{
+		root:         root,
+		showRoot:     showRoot,
+		cancelShows:  cancelShows,
+		clock:        newPausedClock(),
+		situation:    crashSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	cancelShows(errors.New("served app crashed"))
+	crashSituation.enter(_Broken{_Place: _Place{show: crashedShow}, problem: "served app crashed"})
+	if err := crashSession.gotoAddress(test.Context(), "0", true); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected gotoAddress after setup crash to return setup crash error, got %v", err)
+	}
+	if state := crashSituation.state(); state.Status != brokenStatus || state.Problem != "served app crashed" {
+		test.Fatalf("gotoAddress after setup crash clobbered broken state: %+v", state)
+	}
+	if !crashSession.clock.paused() {
+		test.Fatal("gotoAddress after setup crash resumed the clock")
+	}
+
+	raceSituation := newSituation()
+	raceSituation.enter(_Showing{_Place: _Place{show: crashedShow}})
+	raceSession := &_Session{
+		root:         root,
+		showRoot:     showRoot,
+		cancelShows:  cancelShows,
+		clock:        newPausedClock(),
+		situation:    raceSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := raceSession.gotoAddress(test.Context(), "0", true); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected gotoAddress with cancelled show context to return cause, got %v", err)
+	}
+	if state := raceSituation.state(); state.Status != showingStatus {
+		test.Fatalf("gotoAddress with cancelled show context changed phase to %+v", state)
+	}
+	if _, err := raceSession.shoot(test.Context(), ShotRequest{}); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected shoot with cancelled show context to return cause, got %v", err)
+	}
+	if _, err := raceSession.filmRange(test.Context(), FilmRequest{}); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected filmRange with cancelled show context to return cause, got %v", err)
+	}
+	if err := raceSession.performStep(test.Context(), `{click: "#go"}`); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected performStep with cancelled show context to return cause, got %v", err)
+	}
+
+	validShow := &_Show{
+		ctx:           test.Context(),
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	brokenReloadSituation := newSituation()
+	brokenReloadSituation.enter(_Broken{_Place: _Place{show: validShow}, problem: "syntax error on line 3"})
+	brokenReloadSession := &_Session{
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    brokenReloadSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := brokenReloadSession.gotoAddress(test.Context(), "0", true); err == nil || !strings.Contains(err.Error(), "syntax error on line 3") {
+		test.Fatalf("expected gotoAddress after broken reload to return reload problem, got %v", err)
+	}
+	if state := brokenReloadSituation.state(); state.Status != brokenStatus || state.Problem != "syntax error on line 3" {
+		test.Fatalf("gotoAddress after broken reload clobbered broken state: %+v", state)
+	}
+	if !brokenReloadSession.clock.paused() {
+		test.Fatal("gotoAddress after broken reload resumed the clock")
+	}
+
+	unloadedSituation := newSituation()
+	unloadedSession := &_Session{
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    unloadedSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := unloadedSession.gotoAddress(test.Context(), "0", false); err == nil {
+		test.Fatal("expected gotoAddress before script is loaded to return an error")
+	}
+	if _, err := unloadedSession.shoot(test.Context(), ShotRequest{}); err == nil {
+		test.Fatal("expected shoot before script is loaded to return an error")
+	}
+	if _, err := unloadedSession.filmRange(test.Context(), FilmRequest{}); err == nil {
+		test.Fatal("expected filmRange before script is loaded to return an error")
+	}
+	if err := unloadedSession.performStep(test.Context(), `{click: "#go"}`); err == nil {
+		test.Fatal("expected performStep before script is loaded to return an error")
+	}
+}
+
+func TestSessionWithStillStagePausesPlayingRunWaitsForHoldOrDoneAndResumes(test *testing.T) {
+	situation := newSituation()
+	clock := newPausedClock()
+	clock.resume()
+	done := make(chan struct{})
+	run := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      &_Show{ctx: test.Context()},
+		cancel:    func() { close(done) },
+		done:      done,
+	}
+	situation.enter(run)
+	session := &_Session{
+		root:      test.Context(),
+		clock:     clock,
+		situation: situation,
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		finished <- session.withStillStage(test.Context(), func() error {
+			clock.lock.Lock()
+			pausedInside := clock.isPaused
+			heldInside := clock.held
+			clock.lock.Unlock()
+			if !pausedInside || heldInside <= 0 {
+				return errors.New("stage callback ran while clock was not paused and held")
+			}
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+
+	select {
+	case <-entered:
+		test.Fatal("withStillStage ran callback while unpaused run had held == 0")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !clock.paused() {
+		test.Fatal("expected withStillStage to pause playing clock while awaiting stillness")
+	}
+
+	sleepCtx, cancelSleep := context.WithCancel(test.Context())
+	sleepDone := make(chan struct{})
+	go func() {
+		defer close(sleepDone)
+		_ = clock.SleepUntil(sleepCtx, clock.Now().Add(time.Hour))
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		test.Fatal("withStillStage did not run callback after playing run entered held sleep")
+	}
+
+	close(release)
+	select {
+	case err := <-finished:
+		if err != nil {
+			test.Fatalf("withStillStage returned unexpected error: %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("withStillStage did not return after callback finished")
+	}
+	if clock.paused() {
+		test.Fatal("expected withStillStage to resume clock that was playing")
+	}
+	cancelSleep()
+	<-sleepDone
+
+	doneSecond := make(chan struct{})
+	runSecond := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      &_Show{ctx: test.Context()},
+		cancel:    func() {},
+		done:      doneSecond,
+	}
+	situation.enter(runSecond)
+	enteredSecond := make(chan struct{})
+	finishedSecond := make(chan error, 1)
+	go func() {
+		finishedSecond <- session.withStillStage(test.Context(), func() error {
+			close(enteredSecond)
+			return nil
+		})
+	}()
+	select {
+	case <-enteredSecond:
+		test.Fatal("withStillStage ran callback before run closed done")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(doneSecond)
+	select {
+	case err := <-finishedSecond:
+		if err != nil {
+			test.Fatalf("withStillStage after run done returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("withStillStage did not unblock after run closed done")
+	}
+	if clock.paused() {
+		test.Fatal("expected clock to resume after run done path")
+	}
+
+	doneThird := make(chan struct{})
+	runThird := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      &_Show{ctx: test.Context()},
+		cancel:    func() { close(doneThird) },
+		done:      doneThird,
+	}
+	situation.enter(runThird)
+	waitCtx, cancelWait := context.WithCancel(test.Context())
+	cancelledResult := make(chan error, 1)
+	go func() {
+		cancelledResult <- session.withStillStage(waitCtx, func() error {
+			return errors.New("callback must not run on cancelled wait")
+		})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelWait()
+	select {
+	case err := <-cancelledResult:
+		if !errors.Is(err, context.Canceled) {
+			test.Fatalf("expected context.Canceled from cancelled withStillStage wait, got %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("withStillStage did not exit on context cancel")
+	}
+	if clock.paused() {
+		test.Fatal("expected cancelled withStillStage to resume previously playing clock")
+	}
+
+	clock.pause()
+	situation.enter(_Showing{_Place: _Place{show: &_Show{ctx: test.Context()}}})
+	ranPaused := false
+	if err := session.withStillStage(test.Context(), func() error {
+		ranPaused = true
+		return nil
+	}); err != nil {
+		test.Fatalf("withStillStage on paused session returned error: %v", err)
+	}
+	if !ranPaused {
+		test.Fatal("withStillStage on paused session did not invoke callback")
+	}
+	if !clock.paused() {
+		test.Fatal("withStillStage resumed an already-paused session")
+	}
+	situation.close()
+}
+
+func TestPrepareSceneForFilmMarksNonCanonicalAndLiveTakeFlags(test *testing.T) {
+	densityOne := 1.0
+	canonicalMovie := script.Moviefilm{FramesPerSecond: 30, Density: &densityOne}
+	planned := film.PlannedScene{
+		SceneIndex: 0,
+		ScenePlay:  film.ScenePlay{Scene: script.Scene{Id: "intro"}},
+	}
+
+	preparedCanonical, isCanonical := prepareSceneForFilm(planned, film.FilmedScene{}, FilmRequest{}, canonicalMovie, canonicalMovie, false)
+	if !isCanonical || preparedCanonical.ScenePlay.NonCanonical || preparedCanonical.ScenePlay.LiveTake {
+		test.Fatalf("canonical scene prepared as canonical=%v nonCanonical=%v liveTake=%v", isCanonical, preparedCanonical.ScenePlay.NonCanonical, preparedCanonical.ScenePlay.LiveTake)
+	}
+
+	preparedMatchingFps, isCanonical := prepareSceneForFilm(planned, film.FilmedScene{}, FilmRequest{Fps: 30}, canonicalMovie, canonicalMovie, false)
+	if isCanonical || !preparedMatchingFps.ScenePlay.NonCanonical || preparedMatchingFps.ScenePlay.LiveTake {
+		test.Fatalf("matching fps override prepared as canonical=%v nonCanonical=%v liveTake=%v", isCanonical, preparedMatchingFps.ScenePlay.NonCanonical, preparedMatchingFps.ScenePlay.LiveTake)
+	}
+
+	liveFirst := planned
+	liveFirst.ScenePlay.FromLive = true
+	preparedLiveFirst, isCanonical := prepareSceneForFilm(liveFirst, film.FilmedScene{}, FilmRequest{}, canonicalMovie, canonicalMovie, true)
+	if isCanonical || !preparedLiveFirst.ScenePlay.NonCanonical || !preparedLiveFirst.ScenePlay.LiveTake {
+		test.Fatalf("live first scene prepared as canonical=%v nonCanonical=%v liveTake=%v", isCanonical, preparedLiveFirst.ScenePlay.NonCanonical, preparedLiveFirst.ScenePlay.LiveTake)
+	}
+
+	liveFollowUp := film.PlannedScene{
+		SceneIndex: 1,
+		ScenePlay:  film.ScenePlay{Scene: script.Scene{Id: "next"}},
+	}
+	preparedLiveFollowUp, isCanonical := prepareSceneForFilm(liveFollowUp, film.FilmedScene{}, FilmRequest{}, canonicalMovie, canonicalMovie, true)
+	if isCanonical || !preparedLiveFollowUp.ScenePlay.NonCanonical || !preparedLiveFollowUp.ScenePlay.LiveTake {
+		test.Fatalf("live follow-up scene prepared as canonical=%v nonCanonical=%v liveTake=%v", isCanonical, preparedLiveFollowUp.ScenePlay.NonCanonical, preparedLiveFollowUp.ScenePlay.LiveTake)
 	}
 }

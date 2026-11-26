@@ -295,6 +295,28 @@ func TestFailedCanonicalFilmEvictsCachedSceneAndNonCanonicalDoesNotOverwrite(tes
 		test.Fatalf("draft fps take overwrote canonical filmedScenes[0]: got exists=%v fps=%v len=%v", exists, afterDraft.PictureFile.FrameRate, afterDraft.Played.Length)
 	}
 
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro", Fps: 30}); err != nil {
+		test.Fatal(err)
+	}
+	afterMatchingFps, exists := opened.session.filmedScenes[0]
+	if !exists || afterMatchingFps.PictureFile.FrameRate != 30 || afterMatchingFps.Played.Length != cached.Played.Length {
+		test.Fatalf("matching-fps non-canonical take overwrote canonical filmedScenes[0]: got exists=%v fps=%v len=%v", exists, afterMatchingFps.PictureFile.FrameRate, afterMatchingFps.Played.Length)
+	}
+
+	if err := opened.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "here..after_click"}); err != nil {
+		test.Fatal(err)
+	}
+	afterLive, exists := opened.session.filmedScenes[0]
+	if !exists || afterLive.PictureFile.FrameRate != 30 || afterLive.Played.Length != cached.Played.Length {
+		test.Fatalf("live take clobbered canonical filmedScenes[0]: got exists=%v fps=%v len=%v", exists, afterLive.PictureFile.FrameRate, afterLive.Played.Length)
+	}
+	if _, liveCached := opened.session.filmedScenes[1]; liveCached {
+		test.Fatal("live take polluted filmedScenes[1]")
+	}
+
 	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro_red..intro_blue"}); err != nil {
 		test.Fatal(err)
 	}
@@ -319,5 +341,130 @@ func TestFailedCanonicalFilmEvictsCachedSceneAndNonCanonicalDoesNotOverwrite(tes
 	}
 	if _, err := opened.Assemble(test.Context(), ""); err == nil {
 		test.Fatal("expected assemble to fail after failed canonical take evicted filmedScenes[0]")
+	}
+}
+
+func TestNonLiveShotAndFilmResetAppStorageAndCookiesWhileLiveTakePreservesThem(test *testing.T) {
+	opened := openStudio(test)
+
+	inspectString := func(expression string) string {
+		test.Helper()
+		answer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: expression})
+		if err != nil {
+			test.Fatal(err)
+		}
+		return fmt.Sprint(answer.(map[string]any)["result"])
+	}
+	dirtyApp := func(marker string) {
+		test.Helper()
+		_, err := opened.studio.Inspect(test.Context(), Question{
+			Side:       stage.InApp,
+			Expression: fmt.Sprintf(`(() => { localStorage.setItem("leak", %q); document.cookie = "leak=%s; path=/"; return "ok"; })()`, marker, marker),
+		})
+		if err != nil {
+			test.Fatal(err)
+		}
+	}
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+	dirtyApp("before-shot-at")
+	if _, err := opened.studio.Shot(test.Context(), ShotRequest{At: "after_click"}); err != nil {
+		test.Fatal(err)
+	}
+	if stored := inspectString(`localStorage.getItem("leak") ?? ""`); stored != "" {
+		test.Fatalf("non-live Shot(At) leaked localStorage: %q", stored)
+	}
+	if cookie := inspectString(`document.cookie`); strings.Contains(cookie, "before-shot-at") {
+		test.Fatalf("non-live Shot(At) leaked cookie: %q", cookie)
+	}
+
+	dirtyApp("before-shot-only")
+	if _, err := opened.studio.Shot(test.Context(), ShotRequest{Only: "click_scene", Every: "500ms"}); err != nil {
+		test.Fatal(err)
+	}
+	if stored := inspectString(`localStorage.getItem("leak") ?? ""`); stored != "" {
+		test.Fatalf("non-live Shot(Only) leaked localStorage: %q", stored)
+	}
+	if cookie := inspectString(`document.cookie`); strings.Contains(cookie, "before-shot-only") {
+		test.Fatalf("non-live Shot(Only) leaked cookie: %q", cookie)
+	}
+
+	dirtyApp("before-film")
+	if _, err := opened.studio.Film(test.Context(), FilmRequest{Only: "click_scene"}); err != nil {
+		test.Fatal(err)
+	}
+	if stored := inspectString(`localStorage.getItem("leak") ?? ""`); stored != "" {
+		test.Fatalf("canonical Film(Only) leaked localStorage: %q", stored)
+	}
+	if cookie := inspectString(`document.cookie`); strings.Contains(cookie, "before-film") {
+		test.Fatalf("canonical Film(Only) leaked cookie: %q", cookie)
+	}
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+	dirtyApp("live-kept")
+	if _, err := opened.studio.Film(test.Context(), FilmRequest{Only: "here..after_click"}); err != nil {
+		test.Fatal(err)
+	}
+	if stored := inspectString(`localStorage.getItem("leak") ?? ""`); stored != "live-kept" {
+		test.Fatalf("live Film(here..after_click) wiped localStorage: got %q, want %q", stored, "live-kept")
+	}
+	if cookie := inspectString(`document.cookie`); !strings.Contains(cookie, "live-kept") {
+		test.Fatalf("live Film(here..after_click) wiped cookie: got %q", cookie)
+	}
+}
+
+func TestSeparateFilmingOfDissolvingKeptBrowserScenePreservesPreviousClosingCurtain(test *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "text/html")
+		io.WriteString(response, clickPage)
+	}))
+	test.Cleanup(app.Close)
+	work := test.TempDir()
+	path := filepath.Join(work, "script.jaml")
+	writeStudioFile(test, filepath.Join(work, "mfs", "swatch.tsx"), fmt.Sprintf(swatchTemplate, "#ff0000"))
+	dissolvingKept := strings.Replace(
+		fmt.Sprintf(studioScript, app.URL),
+		"    - id: mid_card\n      layers:\n        - name: card\n          template: swatch\n        - keep: app\n",
+		"    - id: mid_card\n      layers:\n        - keep: app\n        - name: card\n          template: swatch\n",
+		1,
+	)
+	dissolvingKept = strings.Replace(
+		dissolvingKept,
+		"    - id: kept_page\n",
+		"    - id: kept_page\n      transition: {kind: dissolve, duration: 200ms}\n",
+		1,
+	)
+	writeStudioFile(test, path, dissolvingKept)
+
+	ctx, cancel := context.WithTimeout(test.Context(), 2*time.Minute)
+	test.Cleanup(cancel)
+	opened, err := Open(ctx, Opening{ScriptPath: path, Provide: func(ctx context.Context, loaded script.Script) context.Context {
+		return ioc.WithProvided(ctx, loaded,
+			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
+			ioc.As[sound.Synthesizer](sound.Silent{}),
+			ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()),
+		)
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { opened.Close() })
+	if problem := opened.State().Problem; problem != "" {
+		test.Fatal(problem)
+	}
+
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "mid_card"}); err != nil {
+		test.Fatal(err)
+	}
+	keptFilmed, err := opened.Film(test.Context(), FilmRequest{Only: "kept_page"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if firstColor := colorAt(test, firstFrameOf(test, keptFilmed.Path), 500, 100); !isRed(firstColor) {
+		test.Fatalf("dissolving kept_page opened on %v, expected red closing frame of mid_card", firstColor)
 	}
 }
