@@ -11,6 +11,7 @@ import (
 	"github.com/gleno/fault"
 	"github.com/gleno/ioc"
 
+	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/sound"
 	"github.com/gleno/moviefilm/internal/speech"
 )
@@ -319,5 +320,108 @@ moviefilm:
 	}
 	if got := chunkLength(emptyZeroScene); got != 0 {
 		test.Fatalf("chunkLength without Closing = %s, want 0", got)
+	}
+}
+
+func TestPlanLiveRangeMultiSceneIsolatesContinuationChunkFiles(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s0
+      layers: [{name: main, template: slide, args: {title: Zero}}]
+      steps: [{say: "Scene zero."}]
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps: [{say: "Scene one."}]
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	assembler := &_WritingAssembler{payload: "canonical-bytes"}
+	player := &_StubPlayer{}
+	filmCtx := ioc.WithProvided(ctx,
+		ioc.As[FilmAssembler](assembler),
+		ioc.As[ScenePlayer](player),
+	)
+
+	canonicalZero, err := FilmScene(filmCtx, 0, allScenes[0])
+	if err != nil {
+		test.Fatal(err)
+	}
+	canonicalOne, err := FilmScene(filmCtx, 1, allScenes[1])
+	if err != nil {
+		test.Fatal(err)
+	}
+	wantCanonicalOnePath := filepath.Join(loaded.Workshop(), "chunks", "01-s1-1280x720-30fps.mp4")
+	if canonicalOne.PictureFile.Path != wantCanonicalOnePath {
+		test.Fatalf("canonical scene 1 path = %q, want %q", canonicalOne.PictureFile.Path, wantCanonicalOnePath)
+	}
+	if canonicalZero.PictureFile.Path != filepath.Join(loaded.Workshop(), "chunks", "00-s0-1280x720-30fps.mp4") {
+		test.Fatalf("canonical scene 0 path = %q", canonicalZero.PictureFile.Path)
+	}
+
+	chosen, err := script.ParseRange("here..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	liveRange, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 0, FromLive: true}, chosen)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(liveRange.Scenes) != 2 {
+		test.Fatalf("liveRange scenes = %d, want 2", len(liveRange.Scenes))
+	}
+	if !liveRange.Scenes[0].ScenePlay.FromLive || !liveRange.Scenes[0].ScenePlay.LiveTake {
+		test.Fatalf("scene 0 flags: FromLive=%v LiveTake=%v, want true true", liveRange.Scenes[0].ScenePlay.FromLive, liveRange.Scenes[0].ScenePlay.LiveTake)
+	}
+	if liveRange.Scenes[1].ScenePlay.FromLive || !liveRange.Scenes[1].ScenePlay.LiveTake {
+		test.Fatalf("scene 1 flags: FromLive=%v LiveTake=%v, want false true", liveRange.Scenes[1].ScenePlay.FromLive, liveRange.Scenes[1].ScenePlay.LiveTake)
+	}
+
+	assembler.payload = "live-bytes"
+	liveZero, err := FilmScene(filmCtx, liveRange.Scenes[0].SceneIndex, liveRange.Scenes[0])
+	if err != nil {
+		test.Fatal(err)
+	}
+	liveOne, err := FilmScene(filmCtx, liveRange.Scenes[1].SceneIndex, liveRange.Scenes[1])
+	if err != nil {
+		test.Fatal(err)
+	}
+	wantLiveZeroPath := filepath.Join(loaded.Workshop(), "chunks", "00-s0-1280x720-30fps-live.mp4")
+	wantLiveOnePath := filepath.Join(loaded.Workshop(), "chunks", "01-s1-1280x720-30fps-live.mp4")
+	if liveZero.PictureFile.Path != wantLiveZeroPath {
+		test.Fatalf("live scene 0 path = %q, want %q", liveZero.PictureFile.Path, wantLiveZeroPath)
+	}
+	if liveOne.PictureFile.Path != wantLiveOnePath || liveOne.PictureFile.Path == wantCanonicalOnePath {
+		test.Fatalf("live scene 1 path = %q, want %q distinct from canonical %q", liveOne.PictureFile.Path, wantLiveOnePath, wantCanonicalOnePath)
+	}
+
+	nonCanonicalOne := allScenes[1]
+	nonCanonicalOne.ScenePlay.NonCanonical = true
+	assembler.payload = "non-canonical-take-bytes"
+	takeOne, err := FilmScene(filmCtx, 1, nonCanonicalOne)
+	if err != nil {
+		test.Fatal(err)
+	}
+	wantTakeOnePath := filepath.Join(loaded.Workshop(), "chunks", "01-s1-1280x720-30fps-take.mp4")
+	if takeOne.PictureFile.Path != wantTakeOnePath || takeOne.PictureFile.Path == wantCanonicalOnePath {
+		test.Fatalf("non-canonical scene 1 path = %q, want %q distinct from canonical %q", takeOne.PictureFile.Path, wantTakeOnePath, wantCanonicalOnePath)
+	}
+
+	canonicalBytes, err := os.ReadFile(wantCanonicalOnePath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if string(canonicalBytes) != "canonical-bytes" {
+		test.Fatalf("canonical scene 1 bytes = %q, want %q", string(canonicalBytes), "canonical-bytes")
 	}
 }

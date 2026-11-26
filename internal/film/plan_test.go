@@ -929,7 +929,7 @@ moviefilm:
 	}
 }
 
-func TestLocateEndTimeInSceneAndRangesExcludeStepsAtExactUpperBound(test *testing.T) {
+func TestLocateTimeInSceneAndRangesExcludeStepsAtExactUpperBound(test *testing.T) {
 	synthetic := ScenePlay{
 		Stretches: []Stretch{
 			{
@@ -955,27 +955,27 @@ func TestLocateEndTimeInSceneAndRangesExcludeStepsAtExactUpperBound(test *testin
 		},
 	}
 
-	position, remainder := locateEndTimeInScene(synthetic, 0)
+	position, remainder := locateTimeInScene(synthetic, 0)
 	if position != (Position{}) || remainder != 0 {
 		test.Fatalf("at 0: got %+v %s, want {0 0} 0", position, remainder)
 	}
 
-	position, remainder = locateEndTimeInScene(synthetic, time.Second)
+	position, remainder = locateTimeInScene(synthetic, time.Second)
 	if position != (Position{Stretch: 0, Step: 1}) || remainder != 0 {
 		test.Fatalf("at exact instant cluster (1s): got %+v %s, want {0 1} 0", position, remainder)
 	}
 
-	position, remainder = locateEndTimeInScene(synthetic, 1500*time.Millisecond)
+	position, remainder = locateTimeInScene(synthetic, 1500*time.Millisecond)
 	if position != (Position{Stretch: 0, Step: 3}) || remainder != 500*time.Millisecond {
 		test.Fatalf("at mid-say (1.5s): got %+v %s, want {0 3} 500ms", position, remainder)
 	}
 
-	position, remainder = locateEndTimeInScene(synthetic, 2*time.Second)
+	position, remainder = locateTimeInScene(synthetic, 2*time.Second)
 	if position != (Position{Stretch: 1, Step: 0}) || remainder != 0 {
 		test.Fatalf("at zero-length stretch boundary (2s): got %+v %s, want {1 0} 0", position, remainder)
 	}
 
-	position, remainder = locateEndTimeInScene(synthetic, 5*time.Second)
+	position, remainder = locateTimeInScene(synthetic, 5*time.Second)
 	if position != synthetic.End() || remainder != 0 {
 		test.Fatalf("at >= sceneLength (5s): got %+v %s, want End() 0", position, remainder)
 	}
@@ -1043,5 +1043,217 @@ moviefilm:
 	pastPlay := plannedPastMid.Scenes[0].ScenePlay
 	if pastPlay.To == nil || *pastPlay.To != (Position{Stretch: 0, Step: 4}) || pastPlay.ToOffset == nil || *pastPlay.ToOffset != 100*time.Millisecond {
 		test.Fatalf("planTimeRange 0s..mid+100ms To=%+v ToOffset=%v, want {0 4} 100ms", pastPlay.To, pastPlay.ToOffset)
+	}
+}
+
+func TestParallelBranchExtensionAdvancesTrailingAnchorAndInstantStepTimes(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: demo
+      layers:
+        - name: main
+          template: slide
+          args: {title: Hi}
+          state: a
+      steps:
+        - parallel:
+            - say: "Hi."
+            - layer: {name: main, state: b, over: 2s}
+        - anchor: after_anim
+        - layer: {name: main, state: a}
+`, speech.Silent{})
+
+	planned, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(planned[0].ScenePlay.Stretches) != 1 {
+		test.Fatalf("stretches = %d, want 1", len(planned[0].ScenePlay.Stretches))
+	}
+	stretch := planned[0].ScenePlay.Stretches[0]
+	if stretch.Length != 2*time.Second {
+		test.Fatalf("stretch.Length = %s, want 2s", stretch.Length)
+	}
+	if len(stretch.Steps) != 3 {
+		test.Fatalf("steps = %d, want 3", len(stretch.Steps))
+	}
+	if stretch.Steps[1].At != 2*time.Second {
+		test.Fatalf("Steps[1].At = %s, want 2s", stretch.Steps[1].At)
+	}
+	if stretch.Steps[2].At != 2*time.Second {
+		test.Fatalf("Steps[2].At = %s, want 2s", stretch.Steps[2].At)
+	}
+	if len(planned[0].Anchors) != 1 || planned[0].Anchors[0].Name != "after_anim" || planned[0].Anchors[0].At != 2*time.Second {
+		test.Fatalf("anchors = %+v, want after_anim at 2s", planned[0].Anchors)
+	}
+	position, offset := locateTimeInScene(planned[0].ScenePlay, time.Second)
+	if position != (Position{Stretch: 0, Step: 0}) || offset != time.Second {
+		test.Fatalf("locateTimeInScene(1s) = %+v, %s; want {0 0}, 1s", position, offset)
+	}
+}
+
+func TestPlanTimeRangeStartIncludesInstantClusterAndZeroLengthStretch(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  click: {description: click, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: intro
+      layers: [{name: main, template: slide, args: {title: Hi}, state: a}]
+      steps:
+        - say: "First line."
+        - anchor: mid
+        - layer: {name: main, state: b}
+        - play: click:0.5
+        - say: "Second line."
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	midAt := allScenes[0].Anchors[0].At
+
+	relativeChoice, err := script.ParseRange("mid..+500ms")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedRelative, err := PlanRange(ctx, &relativeChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	relativePlay := plannedRelative.Scenes[0].ScenePlay
+	if relativePlay.From != (Position{Stretch: 0, Step: 1}) || relativePlay.FromOffset != 0 {
+		test.Fatalf("mid..+500ms From=%+v FromOffset=%s, want {0 1} 0", relativePlay.From, relativePlay.FromOffset)
+	}
+
+	explicitChoice, err := script.ParseRange(midAt.String() + "..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedExplicit, err := PlanRange(ctx, &explicitChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	explicitPlay := plannedExplicit.Scenes[0].ScenePlay
+	if explicitPlay.From != (Position{Stretch: 0, Step: 1}) || explicitPlay.FromOffset != 0 {
+		test.Fatalf("midAt..end From=%+v FromOffset=%s, want {0 1} 0", explicitPlay.From, explicitPlay.FromOffset)
+	}
+
+	zeroStretchCtx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  click: {description: click, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: beats
+      layers: [{name: main, template: slide, args: {title: Beats}}]
+      steps:
+        - wait: 1s
+        - anchor: cue
+        - play: click:0.5
+        - wait: 1s
+`, speech.Silent{})
+
+	firstHalfChoice, err := script.ParseRange("0s..1s")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedFirstHalf, err := PlanRange(zeroStretchCtx, &firstHalfChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	firstHalfPlay := plannedFirstHalf.Scenes[0].ScenePlay
+	if firstHalfPlay.To == nil || *firstHalfPlay.To != (Position{Stretch: 1, Step: 0}) || firstHalfPlay.ToOffset == nil || *firstHalfPlay.ToOffset != 0 {
+		test.Fatalf("0s..1s To=%+v ToOffset=%v, want {1 0} 0", firstHalfPlay.To, firstHalfPlay.ToOffset)
+	}
+
+	secondHalfChoice, err := script.ParseRange("1s..2s")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedSecondHalf, err := PlanRange(zeroStretchCtx, &secondHalfChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	secondHalfPlay := plannedSecondHalf.Scenes[0].ScenePlay
+	if secondHalfPlay.From != (Position{Stretch: 1, Step: 0}) || secondHalfPlay.FromOffset != 0 {
+		test.Fatalf("1s..2s From=%+v FromOffset=%s, want {1 0} 0", secondHalfPlay.From, secondHalfPlay.FromOffset)
+	}
+}
+
+func TestReadParallelRejectsMultiStepSpeakingBranch(test *testing.T) {
+	baseCtx, baseLoaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - wait: 1s
+`, speech.Silent{})
+	waitStep := baseLoaded.Moviefilm.Scenes[0].Steps[0]
+
+	cases := []struct {
+		name     string
+		branches []script.Branch
+	}{
+		{
+			name: "leading step before say",
+			branches: []script.Branch{
+				{Steps: []script.Step{waitStep, {Say: &script.SayStep{Text: "Hi."}}}},
+				{Steps: []script.Step{waitStep}},
+			},
+		},
+		{
+			name: "trailing step after say",
+			branches: []script.Branch{
+				{Steps: []script.Step{{Say: &script.SayStep{Text: "Hi."}}, waitStep}},
+				{Steps: []script.Step{waitStep}},
+			},
+		},
+		{
+			name: "multiple speaking branches",
+			branches: []script.Branch{
+				{Steps: []script.Step{{Say: &script.SayStep{Text: "One."}}}},
+				{Steps: []script.Step{{Say: &script.SayStep{Text: "Two."}}}},
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		test.Run(testCase.name, func(subtest *testing.T) {
+			loaded := baseLoaded
+			scene := loaded.Moviefilm.Scenes[0]
+			scene.Steps = []script.Step{{Parallel: testCase.branches}}
+			loaded.Moviefilm.Scenes = []script.Scene{scene}
+			ctx := ioc.WithOverride(baseCtx, loaded)
+			if _, err := Plan(ctx); err == nil {
+				subtest.Fatalf("Plan succeeded for %s, want error", testCase.name)
+			}
+		})
 	}
 }

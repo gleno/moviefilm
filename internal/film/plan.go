@@ -309,7 +309,7 @@ func (group _SpokenGroup) stretchOver(spoken speech.Spoken, loaded script.Script
 				return spoken.TimeAt(group.joinedText.Says[sayPos], 0)
 			}
 		}
-		return spoken.Length
+		return stretch.Length
 	}
 	var spokenPositions []int
 	for index, line := range lines {
@@ -321,6 +321,9 @@ func (group _SpokenGroup) stretchOver(spoken speech.Spoken, loaded script.Script
 			spokenPositions = append(spokenPositions, index)
 		} else if group.joinedText.Text != "" {
 			stepPlay.At = nextSayAt(index)
+		}
+		if len(stepPlay.Branches) > 0 {
+			stretch.Length = max(stretch.Length, stepPlay.At+maxBranchesLength(stepPlay.Branches, loaded))
 		}
 		stretch.Steps = append(stretch.Steps, stepPlay)
 	}
@@ -347,11 +350,6 @@ func (group _SpokenGroup) stretchOver(spoken speech.Spoken, loaded script.Script
 			if actionsLength > untilNext {
 				return Stretch{}, fault.Errorf("%s: its parallel actions take %s but the next say starts %s after it; add a wait step to split the stretch", lines[index].place, actionsLength, untilNext)
 			}
-		}
-	}
-	for _, stepPlay := range stretch.Steps {
-		if len(stepPlay.Branches) > 0 {
-			stretch.Length = max(stretch.Length, stepPlay.At+maxBranchesLength(stepPlay.Branches, loaded))
 		}
 	}
 	return stretch, nil

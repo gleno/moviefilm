@@ -125,11 +125,14 @@ func sceneChunkBaseName(number int, scenePlay ScenePlay, size script.Size, frame
 		name = fmt.Sprintf("%02d-%s", number, scenePlay.Scene.Id)
 	}
 	baseName := fmt.Sprintf("%s-%dx%d-%dfps", name, size.Width, size.Height, int(frameRate))
-	if scenePlay.FromLive {
+	if scenePlay.FromLive || scenePlay.LiveTake {
 		return baseName + "-live"
 	}
 	if isSlicedScenePlay(scenePlay) {
 		return baseName + "-slice"
+	}
+	if scenePlay.NonCanonical {
+		return baseName + "-take"
 	}
 	return baseName
 }

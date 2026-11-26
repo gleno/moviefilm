@@ -439,7 +439,7 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 			sliced.ScenePlay.FromOffset = rem
 		}
 		if toTime < sceneEnd {
-			position, remainder := locateEndTimeInScene(scene.ScenePlay, toTime-cursor)
+			position, remainder := locateTimeInScene(scene.ScenePlay, toTime-cursor)
 			sliced.ScenePlay.To = &position
 			sliced.ScenePlay.ToOffset = &remainder
 		}
@@ -556,32 +556,6 @@ func LocatePoint(scenes []PlannedScene, point script.Point) (ResolvedPoint, erro
 }
 
 func locateTimeInScene(scenePlay ScenePlay, at time.Duration) (Position, time.Duration) {
-	if at <= 0 {
-		return Position{}, 0
-	}
-	var cursor time.Duration
-	for stretchIndex, stretch := range scenePlay.Stretches {
-		stretchTotal := stretch.Length + stretch.Linger
-		if at < cursor+stretchTotal {
-			within := at - cursor
-			if len(stretch.Steps) == 0 {
-				return Position{Stretch: stretchIndex}, within
-			}
-			chosenStep := 0
-			for stepIndex, stepPlay := range stretch.Steps {
-				if stepPlay.At <= within {
-					chosenStep = stepIndex
-				}
-			}
-			rem := max(within-stretch.Steps[chosenStep].At, 0)
-			return Position{Stretch: stretchIndex, Step: chosenStep}, rem
-		}
-		cursor += stretchTotal
-	}
-	return scenePlay.End(), 0
-}
-
-func locateEndTimeInScene(scenePlay ScenePlay, at time.Duration) (Position, time.Duration) {
 	if at <= 0 {
 		return Position{}, 0
 	}
@@ -736,7 +710,7 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 			sliced.ScenePlay.FromOffset = rem
 		}
 		if toTime < sceneEnd {
-			position, remainder := locateEndTimeInScene(scene.ScenePlay, toTime-cursor)
+			position, remainder := locateTimeInScene(scene.ScenePlay, toTime-cursor)
 			sliced.ScenePlay.To = &position
 			sliced.ScenePlay.ToOffset = &remainder
 		}
@@ -750,6 +724,11 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 	}
 	if len(planned) == 0 {
 		return PlannedRange{}, fault.Errorf("range here..%s is empty", toLabel)
+	}
+	if planned[0].ScenePlay.FromLive {
+		for index := range planned {
+			planned[index].ScenePlay.LiveTake = true
+		}
 	}
 	shareTracks(planned)
 	markEdgeFades(loaded, planned)

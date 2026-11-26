@@ -101,8 +101,14 @@ func (lineReader _LineReader) readStep(place string, step script.Step) ([]_Line,
 func (lineReader _LineReader) readParallel(place string, step script.Step) ([]_Line, error) {
 	var speakingBranch *script.Branch
 	var otherBranches []script.Branch
-	for _, branch := range step.Parallel {
+	for branchIndex, branch := range step.Parallel {
 		if branchSpeaks(branch) {
+			if speakingBranch != nil {
+				return nil, fault.Errorf("%s.parallel[%d]: at most one branch in parallel may speak", place, branchIndex)
+			}
+			if len(branch.Steps) != 1 || branch.Steps[0].Say == nil {
+				return nil, fault.Errorf("%s.parallel[%d]: a speaking branch in parallel must contain only a single say step", place, branchIndex)
+			}
 			copyBranch := branch
 			speakingBranch = &copyBranch
 		} else {
@@ -116,33 +122,16 @@ func (lineReader _LineReader) readParallel(place string, step script.Step) ([]_L
 			stepPlay:    StepPlay{Step: step, Branches: otherBranches},
 		}}, nil
 	}
-	sayStep, leadSteps, tailSteps := splitSpeakingBranch(*speakingBranch)
-	var lines []_Line
-	for index, lead := range leadSteps {
-		leadLines, err := lineReader.readStep(fmt.Sprintf("%s.lead[%d]", place, index), lead)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, leadLines...)
-	}
-	sayLines, err := lineReader.linesOfSay(place, sayStep, otherBranches)
+	sayLines, err := lineReader.linesOfSay(place, *speakingBranch.Steps[0].Say, otherBranches)
 	if err != nil {
 		return nil, err
 	}
-	if !allBranchesKnown(otherBranches) {
+	if !allBranchesKnown(otherBranches) && len(sayLines) > 0 {
 		last := &sayLines[len(sayLines)-1]
 		last.say.SplitsAfter = true
 		last.splitsAfter = true
 	}
-	lines = append(lines, sayLines...)
-	for index, tail := range tailSteps {
-		tailLines, err := lineReader.readStep(fmt.Sprintf("%s.tail[%d]", place, index), tail)
-		if err != nil {
-			return nil, err
-		}
-		lines = append(lines, tailLines...)
-	}
-	return lines, nil
+	return sayLines, nil
 }
 
 func branchSpeaks(branch script.Branch) bool {
@@ -152,15 +141,6 @@ func branchSpeaks(branch script.Branch) bool {
 		}
 	}
 	return false
-}
-
-func splitSpeakingBranch(branch script.Branch) (script.SayStep, []script.Step, []script.Step) {
-	for index, step := range branch.Steps {
-		if step.Say != nil {
-			return *step.Say, branch.Steps[:index], branch.Steps[index+1:]
-		}
-	}
-	return script.SayStep{}, branch.Steps, nil
 }
 
 func allBranchesKnown(branches []script.Branch) bool {
