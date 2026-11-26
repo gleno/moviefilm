@@ -100,6 +100,8 @@ func (plannedScene PlannedScene) placeCues(played Played) []PlacedCue {
 		}
 		stretchEnd, hasEnd := played.StretchEnds[stretch]
 		stretchLength := plannedScene.ScenePlay.Stretches[stretch].Length
+		to := plannedScene.ScenePlay.To
+		truncated := hasEnd && ((to != nil && to.Stretch == stretch) || stretchEnd < stretchStart+stretchLength)
 		for index, placed := range heard.Cues() {
 			isVoice := index == 0 && len(heard.Voice.Clip.Audio) > 0
 			rawAt := stretchStart + placed.At
@@ -114,7 +116,7 @@ func (plannedScene PlannedScene) placeCues(played Played) []PlacedCue {
 			}
 			var trimEnd time.Duration
 			if hasEnd {
-				if rawAt >= stretchEnd {
+				if (truncated && rawAt >= stretchEnd) || (!truncated && rawAt > stretchEnd) {
 					continue
 				}
 				if isVoice {

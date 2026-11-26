@@ -24,6 +24,15 @@ func (voice *_CountingVoice) SynthesizeVoice(ctx context.Context, declared scrip
 	return speech.Silent{}.SynthesizeVoice(ctx, declared, text)
 }
 
+type _CountingSound struct {
+	calls []string
+}
+
+func (spy *_CountingSound) SynthesizeSound(ctx context.Context, declared script.Sound) (sound.Clip, error) {
+	spy.calls = append(spy.calls, declared.Description)
+	return sound.Silent{}.SynthesizeSound(ctx, declared)
+}
+
 func loadFilmContext(test *testing.T, text string, voice speech.VoiceSynthesizer) (context.Context, script.Script) {
 	test.Helper()
 	directory := test.TempDir()
@@ -739,5 +748,300 @@ moviefilm:
 	}
 	if len(direct.HurryScenes) != 0 {
 		test.Fatalf("expected no HurryScenes when FromLive=true, got %+v", direct.HurryScenes)
+	}
+}
+
+func TestPlaceCuesKeepsTrailingSoundMarkOnCompletedStretchAndDropsAtTruncatedCutoff(test *testing.T) {
+	dingClip := sound.Clip{Audio: []byte("ding"), Format: "wav"}
+	voiceClip := sound.Clip{Audio: []byte("voice"), Format: "wav"}
+
+	completed := PlannedScene{
+		ScenePlay: ScenePlay{
+			Stretches: []Stretch{{Length: time.Second}},
+		},
+		Heard: []Heard{{
+			Voice: Cue{Clip: voiceClip, Volume: 1},
+			Sounds: []PlacedCue{
+				{Cue: Cue{Clip: dingClip, Volume: 0.8}, At: time.Second},
+				{Cue: Cue{Clip: dingClip, Volume: 0.5}, At: 1100 * time.Millisecond},
+			},
+		}},
+	}
+	completedCues := completed.placeCues(Played{
+		StretchStarts: map[int]time.Duration{0: 0},
+		StretchEnds:   map[int]time.Duration{0: time.Second},
+	})
+	if len(completedCues) != 2 {
+		test.Fatalf("completed cues = %+v, want voice + trailing sound mark (excluding mark past end)", completedCues)
+	}
+	if completedCues[1].At != time.Second || completedCues[1].Volume != 0.8 {
+		test.Fatalf("trailing sound cue = %+v, want At=1s Volume=0.8", completedCues[1])
+	}
+
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  ding: {description: ding, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - say: "Done! <ding>"
+`, speech.Silent{})
+	plannedScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	stretchLength := plannedScenes[0].ScenePlay.Stretches[0].Length
+	scriptCues := plannedScenes[0].placeCues(Played{
+		StretchStarts: map[int]time.Duration{0: 0},
+		StretchEnds:   map[int]time.Duration{0: stretchLength},
+	})
+	if len(scriptCues) != 2 || scriptCues[1].At != stretchLength {
+		test.Fatalf("planned trailing mark cues = %+v, want voice + ding at %s", scriptCues, stretchLength)
+	}
+
+	cutoffPosition := Position{Stretch: 0, Step: 1}
+	truncated := PlannedScene{
+		ScenePlay: ScenePlay{
+			Stretches: []Stretch{{Length: time.Second}},
+			To:        &cutoffPosition,
+		},
+		Heard: []Heard{{
+			Voice: Cue{Clip: voiceClip, Volume: 1},
+			Sounds: []PlacedCue{
+				{Cue: Cue{Clip: dingClip, Volume: 0.4}, At: 400 * time.Millisecond},
+				{Cue: Cue{Clip: dingClip, Volume: 0.8}, At: time.Second},
+			},
+		}},
+	}
+	truncatedCues := truncated.placeCues(Played{
+		StretchStarts: map[int]time.Duration{0: 0},
+		StretchEnds:   map[int]time.Duration{0: time.Second},
+	})
+	if len(truncatedCues) != 2 {
+		test.Fatalf("truncated cues = %+v, want voice + pre-cutoff mark only", truncatedCues)
+	}
+	if truncatedCues[1].At != 400*time.Millisecond {
+		test.Fatalf("kept sound mark = %+v, want At=400ms", truncatedCues[1])
+	}
+}
+
+func TestPlanAnchorRangeSkipsSynthesisForExcludedToSceneAndExcludedToStretch(test *testing.T) {
+	voice := &_CountingVoice{}
+	soundSpy := &_CountingSound{}
+	ctx, _ := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  keepDing: {description: keep-ding, duration: 500ms}
+  skipTrack: {description: skip-track, duration: 2s, loop: true}
+  skipDing: {description: skip-ding, duration: 500ms}
+  skipClick: {description: skip-click, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: s1
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - say: "Scene one spoken. <keepDing>"
+        - wait: 200ms
+        - anchor: stopStretch
+        - play: skipClick
+        - say: "Excluded stretch narration. <skipDing>"
+    - id: s2
+      layers: [{name: main, template: slide, args: {title: Two}}]
+      audio:
+        bed: {sound: skipTrack, volume: 0.3}
+      steps:
+        - anchor: topOfS2
+        - play: skipClick
+        - say: "Excluded scene two narration. <skipDing>"
+`, voice)
+	ctx = ioc.WithOverride(ctx, ioc.As[sound.Synthesizer](soundSpy))
+
+	chosenSceneCutoff, err := script.ParseRange("s1..topOfS2")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedSceneCutoff, err := PlanRange(ctx, &chosenSceneCutoff)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(plannedSceneCutoff.Scenes) != 1 || plannedSceneCutoff.Scenes[0].SceneIndex != 0 {
+		test.Fatalf("planned scenes = %+v, want only scene 0", plannedSceneCutoff.Scenes)
+	}
+	for _, called := range voice.calls {
+		if strings.Contains(called, "Excluded scene two") {
+			test.Fatalf("synthesized voice for excluded toScene: %q", voice.calls)
+		}
+	}
+	for _, called := range soundSpy.calls {
+		if called == "skip-track" {
+			test.Fatalf("synthesized track sound for excluded toScene: %q", soundSpy.calls)
+		}
+	}
+
+	voice.calls = nil
+	soundSpy.calls = nil
+	chosenStretchCutoff, err := script.ParseRange("start..stopStretch")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedStretchCutoff, err := PlanRange(ctx, &chosenStretchCutoff)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(plannedStretchCutoff.Scenes) != 1 {
+		test.Fatalf("planned scenes = %d, want 1", len(plannedStretchCutoff.Scenes))
+	}
+	expectedTo := Position{Stretch: 2, Step: 0}
+	if plannedStretchCutoff.Scenes[0].ScenePlay.To == nil || *plannedStretchCutoff.Scenes[0].ScenePlay.To != expectedTo {
+		test.Fatalf("To = %+v, want %+v", plannedStretchCutoff.Scenes[0].ScenePlay.To, expectedTo)
+	}
+	if len(voice.calls) != 1 || voice.calls[0] != "Scene one spoken." {
+		test.Fatalf("voice calls = %q, want only [Scene one spoken.]", voice.calls)
+	}
+	if len(soundSpy.calls) != 1 || soundSpy.calls[0] != "keep-ding" {
+		test.Fatalf("sound calls = %q, want only [keep-ding]", soundSpy.calls)
+	}
+
+	voice.calls = nil
+	soundSpy.calls = nil
+	emptySameScene, err := script.ParseRange("s2..topOfS2")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, err := PlanRange(ctx, &emptySameScene); err == nil {
+		test.Fatalf("expected empty range error for s2..topOfS2")
+	}
+	if len(voice.calls) != 0 || len(soundSpy.calls) != 0 {
+		test.Fatalf("expected zero synthesis calls on empty range, got voice=%q sounds=%q", voice.calls, soundSpy.calls)
+	}
+}
+
+func TestLocateEndTimeInSceneAndRangesExcludeStepsAtExactUpperBound(test *testing.T) {
+	synthetic := ScenePlay{
+		Stretches: []Stretch{
+			{
+				Length: 2 * time.Second,
+				Steps: []StepPlay{
+					{At: 0, Speaks: true},
+					{At: time.Second, Instant: true},
+					{At: time.Second, Instant: true},
+					{At: time.Second, Speaks: true},
+				},
+			},
+			{
+				Length: 0,
+				Steps:  []StepPlay{{At: 0, Instant: true}},
+			},
+			{
+				Length: time.Second,
+				Steps: []StepPlay{
+					{At: 0, Instant: true},
+					{At: 0, Speaks: true},
+				},
+			},
+		},
+	}
+
+	position, remainder := locateEndTimeInScene(synthetic, 0)
+	if position != (Position{}) || remainder != 0 {
+		test.Fatalf("at 0: got %+v %s, want {0 0} 0", position, remainder)
+	}
+
+	position, remainder = locateEndTimeInScene(synthetic, time.Second)
+	if position != (Position{Stretch: 0, Step: 1}) || remainder != 0 {
+		test.Fatalf("at exact instant cluster (1s): got %+v %s, want {0 1} 0", position, remainder)
+	}
+
+	position, remainder = locateEndTimeInScene(synthetic, 1500*time.Millisecond)
+	if position != (Position{Stretch: 0, Step: 3}) || remainder != 500*time.Millisecond {
+		test.Fatalf("at mid-say (1.5s): got %+v %s, want {0 3} 500ms", position, remainder)
+	}
+
+	position, remainder = locateEndTimeInScene(synthetic, 2*time.Second)
+	if position != (Position{Stretch: 1, Step: 0}) || remainder != 0 {
+		test.Fatalf("at zero-length stretch boundary (2s): got %+v %s, want {1 0} 0", position, remainder)
+	}
+
+	position, remainder = locateEndTimeInScene(synthetic, 5*time.Second)
+	if position != synthetic.End() || remainder != 0 {
+		test.Fatalf("at >= sceneLength (5s): got %+v %s, want End() 0", position, remainder)
+	}
+
+	ctx, loaded := loadFilmContext(test, `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+sounds:
+  click: {description: click, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: intro
+      layers: [{name: main, template: slide, args: {title: Hi}, state: a}]
+      steps:
+        - say: "First line."
+        - anchor: mid
+        - layer: {name: main, state: b}
+        - play: click:0.5
+        - say: "Second line."
+`, speech.Silent{})
+
+	allScenes, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	timeChoice, err := script.ParseRange("0s..mid")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedTime, err := PlanRange(ctx, &timeChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	timePlay := plannedTime.Scenes[0].ScenePlay
+	if timePlay.To == nil || *timePlay.To != (Position{Stretch: 0, Step: 1}) || timePlay.ToOffset == nil || *timePlay.ToOffset != 0 {
+		test.Fatalf("planTimeRange 0s..mid To=%+v ToOffset=%v, want {0 1} 0", timePlay.To, timePlay.ToOffset)
+	}
+
+	liveChoice, err := script.ParseRange("here..mid")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedLive, err := PlanLiveRange(loaded, allScenes, ResolvedPoint{SceneIndex: 0, FromLive: true}, liveChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	livePlay := plannedLive.Scenes[0].ScenePlay
+	if livePlay.To == nil || *livePlay.To != (Position{Stretch: 0, Step: 1}) || livePlay.ToOffset == nil || *livePlay.ToOffset != 0 {
+		test.Fatalf("PlanLiveRange here..mid To=%+v ToOffset=%v, want {0 1} 0", livePlay.To, livePlay.ToOffset)
+	}
+
+	pastMidChoice, err := script.ParseRange("0s..mid+100ms")
+	if err != nil {
+		test.Fatal(err)
+	}
+	plannedPastMid, err := PlanRange(ctx, &pastMidChoice)
+	if err != nil {
+		test.Fatal(err)
+	}
+	pastPlay := plannedPastMid.Scenes[0].ScenePlay
+	if pastPlay.To == nil || *pastPlay.To != (Position{Stretch: 0, Step: 4}) || pastPlay.ToOffset == nil || *pastPlay.ToOffset != 100*time.Millisecond {
+		test.Fatalf("planTimeRange 0s..mid+100ms To=%+v ToOffset=%v, want {0 4} 100ms", pastPlay.To, pastPlay.ToOffset)
 	}
 }

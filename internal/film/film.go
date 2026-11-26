@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/gleno/fault"
 	"github.com/gleno/ioc"
@@ -81,18 +82,75 @@ func (plannedScene PlannedScene) After(before FilmedScene) PlannedScene {
 
 func FilmScene(ctx context.Context, number int, plannedScene PlannedScene) (FilmedScene, error) {
 	loaded := ioc.GetProvided[script.Script](ctx)
+	size := loaded.Moviefilm.PictureSize()
+	frameRate := FrameRate(loaded.Moviefilm.FramesPerSecond)
+	chunksDirectory := filepath.Join(loaded.Workshop(), "chunks")
+	if err := os.MkdirAll(chunksDirectory, 0o755); err != nil {
+		return FilmedScene{}, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	}
+	baseName := sceneChunkBaseName(number, plannedScene.ScenePlay, size, frameRate)
+	destinationPath := filepath.Join(chunksDirectory, baseName+".mp4")
+	temporaryFile, err := os.CreateTemp(chunksDirectory, baseName+"-*.tmp.mp4")
+	if err != nil {
+		return FilmedScene{}, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	}
+	temporaryPath := temporaryFile.Name()
+	if err := temporaryFile.Close(); err != nil {
+		_ = os.Remove(temporaryPath)
+		return FilmedScene{}, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	}
+	destinationFile := PictureFile{
+		Path:      destinationPath,
+		Size:      size,
+		FrameRate: frameRate,
+	}
+	temporaryPictureFile := destinationFile
+	temporaryPictureFile.Path = temporaryPath
+	played, err := shootScene(ctx, plannedScene, temporaryPictureFile)
+	filmedScene := FilmedScene{PlannedScene: plannedScene, Played: played, PictureFile: destinationFile}
+	if err != nil {
+		_ = os.Remove(temporaryPath)
+		return filmedScene, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	}
+	if err := os.Rename(temporaryPath, destinationPath); err != nil {
+		_ = os.Remove(temporaryPath)
+		return filmedScene, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	}
+	return filmedScene, nil
+}
+
+func sceneChunkBaseName(number int, scenePlay ScenePlay, size script.Size, frameRate FrameRate) string {
 	name := fmt.Sprintf("scene-%03d", number)
-	if plannedScene.ScenePlay.Scene.Id != "" {
-		name = fmt.Sprintf("%02d-%s", number, plannedScene.ScenePlay.Scene.Id)
+	if scenePlay.Scene.Id != "" {
+		name = fmt.Sprintf("%02d-%s", number, scenePlay.Scene.Id)
 	}
-	pictureFile := PictureFile{
-		Path:      filepath.Join(loaded.Workshop(), "chunks", name+".mp4"),
-		Size:      loaded.Moviefilm.PictureSize(),
-		FrameRate: FrameRate(loaded.Moviefilm.FramesPerSecond),
+	baseName := fmt.Sprintf("%s-%dx%d-%dfps", name, size.Width, size.Height, int(frameRate))
+	if scenePlay.FromLive {
+		return baseName + "-live"
 	}
-	played, err := shootScene(ctx, plannedScene, pictureFile)
-	filmedScene := FilmedScene{PlannedScene: plannedScene, Played: played, PictureFile: pictureFile}
-	return filmedScene, fault.Wrapf(err, "moviefilm.scenes[%d]", number)
+	if isSlicedScenePlay(scenePlay) {
+		return baseName + "-slice"
+	}
+	return baseName
+}
+
+func isSlicedScenePlay(scenePlay ScenePlay) bool {
+	return scenePlay.From != (Position{}) ||
+		scenePlay.FromOffset != 0 ||
+		scenePlay.To != nil ||
+		scenePlay.ToOffset != nil
+}
+
+func chunkLength(filmedScene FilmedScene) time.Duration {
+	frameRate := filmedScene.PictureFile.FrameRate
+	if frameRate <= 0 {
+		return filmedScene.Played.Length
+	}
+	length := frameRate.Rounded(filmedScene.Played.Length)
+	if length == 0 && len(filmedScene.Played.Closing) > 0 {
+		return frameRate.LengthOf(1)
+	}
+	return length
 }
 
 func sharingTracks(filmedScenes []FilmedScene) []PlannedScene {
@@ -121,7 +179,7 @@ func AssembleFilmedScenesTo(ctx context.Context, output string, filmedScenes []F
 		playeds = append(playeds, filmedScene.Played)
 		assembly.Chunks = append(assembly.Chunks, Chunk{
 			PictureFile: filmedScene.PictureFile,
-			Length:      filmedScene.PictureFile.FrameRate.Rounded(filmedScene.Played.Length),
+			Length:      chunkLength(filmedScene),
 			PlacedCues:  plannedScenes[index].placeCues(filmedScene.Played),
 			Tracks:      plannedScenes[index].Tracks,
 		})

@@ -340,16 +340,22 @@ func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Ra
 		var toPos *Position
 		var skipAfter *int
 		if index == toScene && toAnchor != "" {
-			pos, ok := findAnchorInGroups(groups, toAnchor)
+			position, ok := findAnchorInGroups(groups, toAnchor)
 			if !ok {
 				return PlannedRange{}, fault.Errorf("anchor %q not found in scene %d", toAnchor, index)
 			}
-			if index == fromScene && !fromPos.Before(pos) {
+			if index == fromScene && !fromPos.Before(position) {
 				return PlannedRange{}, fault.Errorf("range %s..%s is empty or reversed", fromLabel, toLabel)
 			}
-			toPos = &pos
-			s := pos.Stretch
-			skipAfter = &s
+			if position == (Position{}) && index != fromScene {
+				continue
+			}
+			toPos = &position
+			endStretch := position.Stretch
+			if position.Step == 0 {
+				endStretch = position.Stretch - 1
+			}
+			skipAfter = &endStretch
 		}
 		plannedScene, err := planSceneScoped(ctx, index, scene, skipBefore, skipAfter)
 		if err != nil {
@@ -433,9 +439,9 @@ func planTimeRange(ctx context.Context, loaded script.Script, chosen script.Rang
 			sliced.ScenePlay.FromOffset = rem
 		}
 		if toTime < sceneEnd {
-			pos, rem := locateTimeInScene(scene.ScenePlay, toTime-cursor)
-			sliced.ScenePlay.To = &pos
-			sliced.ScenePlay.ToOffset = &rem
+			position, remainder := locateEndTimeInScene(scene.ScenePlay, toTime-cursor)
+			sliced.ScenePlay.To = &position
+			sliced.ScenePlay.ToOffset = &remainder
 		}
 		overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
 		sliced.ScenePlay.Overlays = overlays
@@ -575,6 +581,35 @@ func locateTimeInScene(scenePlay ScenePlay, at time.Duration) (Position, time.Du
 	return scenePlay.End(), 0
 }
 
+func locateEndTimeInScene(scenePlay ScenePlay, at time.Duration) (Position, time.Duration) {
+	if at <= 0 {
+		return Position{}, 0
+	}
+	var cursor time.Duration
+	for stretchIndex, stretch := range scenePlay.Stretches {
+		stretchTotal := stretch.Length + stretch.Linger
+		if at < cursor+stretchTotal || (stretchTotal == 0 && at == cursor) {
+			within := at - cursor
+			if len(stretch.Steps) == 0 {
+				return Position{Stretch: stretchIndex}, within
+			}
+			for stepIndex, stepPlay := range stretch.Steps {
+				if stepPlay.At >= within {
+					if stepPlay.At == within || stepIndex == 0 {
+						return Position{Stretch: stretchIndex, Step: stepIndex}, 0
+					}
+					previousIndex := stepIndex - 1
+					return Position{Stretch: stretchIndex, Step: previousIndex}, within - stretch.Steps[previousIndex].At
+				}
+			}
+			lastIndex := len(stretch.Steps) - 1
+			return Position{Stretch: stretchIndex, Step: lastIndex}, within - stretch.Steps[lastIndex].At
+		}
+		cursor += stretchTotal
+	}
+	return scenePlay.End(), 0
+}
+
 func totalFilmLength(scenes []PlannedScene) time.Duration {
 	var total time.Duration
 	for _, scene := range scenes {
@@ -701,9 +736,9 @@ func PlanLiveRange(loaded script.Script, allScenes []PlannedScene, from Resolved
 			sliced.ScenePlay.FromOffset = rem
 		}
 		if toTime < sceneEnd {
-			pos, rem := locateTimeInScene(scene.ScenePlay, toTime-cursor)
-			sliced.ScenePlay.To = &pos
-			sliced.ScenePlay.ToOffset = &rem
+			position, remainder := locateEndTimeInScene(scene.ScenePlay, toTime-cursor)
+			sliced.ScenePlay.To = &position
+			sliced.ScenePlay.ToOffset = &remainder
 		}
 		overlays, kept := FoldStateBefore(loaded, sliced.SceneIndex)
 		sliced.ScenePlay.Overlays = overlays

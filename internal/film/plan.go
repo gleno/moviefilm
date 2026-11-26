@@ -28,7 +28,14 @@ func planSceneScoped(ctx context.Context, sceneIndex int, scene script.Scene, sk
 	if err != nil {
 		return PlannedScene{}, err
 	}
-	actionClips, err := synthesizeStepSounds(ctx, lines)
+	groups := groupLines(lines)
+	var scopedLines []_Line
+	for stretchIndex, group := range groups {
+		if isStretchIncluded(stretchIndex, skipBefore, skipAfter) {
+			scopedLines = append(scopedLines, group.lines...)
+		}
+	}
+	actionClips, err := synthesizeStepSounds(ctx, scopedLines)
 	if err != nil {
 		return PlannedScene{}, err
 	}
@@ -42,15 +49,8 @@ func planSceneScoped(ctx context.Context, sceneIndex int, scene script.Scene, sk
 		Tracks:      tracks,
 		actionClips: actionClips,
 	}
-	groups := groupLines(lines)
 	for stretchIndex, group := range groups {
-		shouldSpeak := true
-		if skipBefore != nil && stretchIndex < *skipBefore {
-			shouldSpeak = false
-		}
-		if skipAfter != nil && stretchIndex > *skipAfter {
-			shouldSpeak = false
-		}
+		shouldSpeak := isStretchIncluded(stretchIndex, skipBefore, skipAfter)
 		var spoken speech.Spoken
 		if shouldSpeak {
 			spoken, err = group.speak(ctx, loaded)
@@ -75,6 +75,16 @@ func planSceneScoped(ctx context.Context, sceneIndex int, scene script.Scene, sk
 	}
 	planned.Anchors = collectAnchors(planned.ScenePlay)
 	return planned, nil
+}
+
+func isStretchIncluded(stretchIndex int, skipBefore *int, skipAfter *int) bool {
+	if skipBefore != nil && stretchIndex < *skipBefore {
+		return false
+	}
+	if skipAfter != nil && stretchIndex > *skipAfter {
+		return false
+	}
+	return true
 }
 
 func collectAnchors(scenePlay ScenePlay) []PlannedAnchor {
