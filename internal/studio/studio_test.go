@@ -90,8 +90,8 @@ moviefilm:
       steps:
         - anchor: intro_red
         - say: "Red red red."
-        - anchor: intro_blue
         - layer: {name: card, state: blue}
+        - anchor: intro_blue
         - say: "Blue blue <knock:0.4> blue."
     - id: click_scene
       transition: {kind: dissolve, duration: 200ms}

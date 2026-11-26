@@ -157,6 +157,7 @@ moviefilm:
         - parallel:
             - say: "Waiting."
             - wait: {ready: "${ (text, url) => text.includes('finished') && url.endsWith('/late') }"}
+        - layer: {name: pointer, show: false}
     - id: broken
       layers:
         - name: bad
@@ -177,6 +178,7 @@ moviefilm:
                 - wait: 400ms
                 - click: "#go"
                 - play: knock:0.3
+        - layer: {name: pointer, show: false}
     - id: inline_sound
       layers:
         - name: card
