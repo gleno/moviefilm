@@ -204,3 +204,217 @@ func TestEnvReachesItsCommandAndTheLaterOnes(test *testing.T) {
 		test.Errorf("the log is %q", log)
 	}
 }
+
+func TestStartStopsBeforeLaunchingCommandsWhenContextIsAlreadyCancelled(test *testing.T) {
+	directory := test.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "slide.tsx"), []byte("export function Slide() { return null }\n"), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	path := filepath.Join(directory, "script.jaml")
+	if err := os.WriteFile(path, []byte("setup:\n  - cmd: \"echo ran > marker\"\n"+scriptTail), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	loaded, err := script.Load(test.Context(), path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancelCause(test.Context())
+	expectedCause := os.ErrDeadlineExceeded
+	cancel(expectedCause)
+
+	_, stop, err := Start(ioc.WithProvided(cancelled, loaded))
+	test.Cleanup(stop)
+	if err != expectedCause {
+		test.Fatalf("Start error = %v, want %v", err, expectedCause)
+	}
+	if _, statErr := os.Stat(filepath.Join(directory, "marker")); statErr == nil {
+		test.Fatalf("command ran despite cancelled context")
+	}
+}
+
+func TestNonServedCommandKillsItsProcessGroupOnContextCancel(test *testing.T) {
+	directory := test.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "slide.tsx"), []byte("export function Slide() { return null }\n"), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	path := filepath.Join(directory, "script.jaml")
+	setupYaml := "setup:\n  - cmd: \"sleep 30 & echo $! > child; echo ready > started; wait\"\n"
+	if err := os.WriteFile(path, []byte(setupYaml+scriptTail), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	loaded, err := script.Load(test.Context(), path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(test.Context())
+	defer cancel(nil)
+
+	done := make(chan error, 1)
+	go func() {
+		_, stop, startErr := Start(ioc.WithProvided(ctx, loaded))
+		defer stop()
+		done <- startErr
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(filepath.Join(directory, "started")); statErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(filepath.Join(directory, "started")); statErr != nil {
+		test.Fatalf("command never started")
+	}
+	childText, err := os.ReadFile(filepath.Join(directory, "child"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	childPid, err := strconv.Atoi(strings.TrimSpace(string(childText)))
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() {
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+	})
+
+	cancel(os.ErrClosed)
+	select {
+	case startErr := <-done:
+		if startErr != os.ErrClosed {
+			test.Fatalf("Start error = %v, want %v", startErr, os.ErrClosed)
+		}
+	case <-time.After(3 * time.Second):
+		test.Fatalf("Start did not return after context cancellation")
+	}
+
+	if killErr := syscall.Kill(childPid, 0); killErr == nil {
+		test.Fatalf("child process %d is still running after cancellation", childPid)
+	}
+}
+
+func TestServedCommandWithDetachedDescendantHoldingStdoutDoesNotHangEnd(test *testing.T) {
+	started := start(test, `
+  - cmd: "sleep 30 & echo $! > child; echo up; exit 0"
+    serve: true
+    ready: "up"
+`)
+	if started.err != nil {
+		test.Fatal(started.err)
+	}
+	childText := strings.TrimSpace(started.read(test, "child"))
+	childPid, err := strconv.Atoi(childText)
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() {
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+	})
+
+	select {
+	case <-started.ctx.Done():
+	case <-time.After(4 * time.Second):
+		test.Fatalf("served command with descendant holding stdout did not finish within WaitDelay")
+	}
+}
+
+func TestInterruptWhenEndedDoesNotHoldGroupLockDuringCallback(test *testing.T) {
+	ended := make(chan struct{})
+	close(ended)
+	served := &_Served{place: "setup[0]", output: newOutput(), ended: ended}
+	servedGroup := &_ServedGroup{served: []*_Served{served}}
+
+	done := make(chan error, 1)
+	go servedGroup.interruptWhenEnded(served, func(cause error) {
+		servedGroup.lock.Lock()
+		servedGroup.isStopping = true
+		servedGroup.lock.Unlock()
+		done <- cause
+	})
+
+	select {
+	case cause := <-done:
+		if cause == nil || !strings.Contains(cause.Error(), "setup[0]") {
+			test.Fatalf("cause = %v, want setup[0] error", cause)
+		}
+	case <-time.After(3 * time.Second):
+		test.Fatalf("deadlock: interrupt callback blocked waiting for servedGroup.lock")
+	}
+}
+
+func TestOutputCapsStdoutAndStderrToTailLimit(test *testing.T) {
+	output := newOutput()
+	stdoutStream := _Stream{output: output, written: &output.stdout}
+	stderrStream := _Stream{output: output, written: &output.stderr}
+
+	chunk := []byte(strings.Repeat("a", 64<<10))
+	for range 5 {
+		if _, err := stdoutStream.Write(chunk); err != nil {
+			test.Fatal(err)
+		}
+	}
+	if _, err := stdoutStream.Write([]byte("STDOUT-TAIL")); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := stderrStream.Write([]byte(strings.Repeat("b", maxOutputBytes+128) + "STDERR-TAIL")); err != nil {
+		test.Fatal(err)
+	}
+
+	stdout, stderr := output.readStreams()
+	if len(stdout) != maxOutputBytes {
+		test.Fatalf("stdout length = %d, want %d", len(stdout), maxOutputBytes)
+	}
+	if !strings.HasSuffix(stdout, "STDOUT-TAIL") {
+		test.Fatalf("stdout lost tail marker")
+	}
+	if len(stderr) != maxOutputBytes {
+		test.Fatalf("stderr length = %d, want %d", len(stderr), maxOutputBytes)
+	}
+	if !strings.HasSuffix(stderr, "STDERR-TAIL") {
+		test.Fatalf("stderr lost tail marker")
+	}
+}
+
+func TestTerminateProcessGroupSkipsSignalingWhenAlreadyEnded(test *testing.T) {
+	ended := make(chan struct{})
+	close(ended)
+	terminateProcessGroup(os.Getpid(), ended, 50*time.Millisecond)
+}
+
+func TestTerminateProcessGroupEscalatesToSigkillWhenSigtermIsIgnored(test *testing.T) {
+	shell := _Shell{directory: test.TempDir(), environment: os.Environ()}
+	process := shell.command("trap '' TERM; echo ready; sleep 30")
+	served, err := serve(process, "setup[0]")
+	if err != nil {
+		test.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		stdout, _ := served.output.readStreams()
+		if strings.Contains(stdout, "ready") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	terminateProcessGroup(served.process.Process.Pid, served.ended, 100*time.Millisecond)
+	select {
+	case <-served.ended:
+	default:
+		test.Fatalf("process was not reaped after SIGKILL escalation")
+	}
+}
+
+func TestStartReturnsCauseWhenServedCommandDiesDuringSubsequentStep(test *testing.T) {
+	started := start(test, `
+  - cmd: "echo up; sleep 0.1; echo died early; exit 1"
+    serve: true
+    ready: "up"
+  - cmd: "sleep 30"
+`)
+	if started.err == nil || !strings.Contains(started.err.Error(), "died early") {
+		test.Fatalf("Start error = %v, want served command failure", started.err)
+	}
+	if started.took > 3*time.Second {
+		test.Fatalf("Start took %s, expected fast cancellation when served command died", started.took)
+	}
+}

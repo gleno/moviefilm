@@ -1,6 +1,7 @@
 package script
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -76,6 +77,8 @@ func ParseRange(written string) (Range, error) {
 		}
 		return Range{Scene: trimmed}, nil
 	}
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
 	var parsed Range
 	if left != "" {
 		from, err := ParsePoint(left)
@@ -87,14 +90,17 @@ func ParseRange(written string) (Range, error) {
 	if right != "" {
 		if after, isRelative := strings.CutPrefix(right, "+"); isRelative {
 			duration, err := parseUnsignedDuration(after)
-			if err != nil {
-				return Range{}, fault.Errorf("%q is not a relative range offset such as +4s", right)
+			if err != nil || duration <= 0 {
+				return Range{}, fault.Errorf("%q is not a positive relative range offset such as +4s", right)
 			}
 			parsed.RelativeTo = &duration
 		} else {
 			to, err := ParsePoint(right)
 			if err != nil {
 				return Range{}, err
+			}
+			if to.HasAnchor && to.Anchor == "here" {
+				return Range{}, fault.Errorf("%q cannot end at \"here\"", written)
 			}
 			parsed.To = &to
 		}
@@ -113,6 +119,11 @@ func parseUnsignedDuration(text string) (time.Duration, error) {
 	return duration, nil
 }
 
+const (
+	maxClockHours   = int64(math.MaxInt64 / time.Hour)
+	maxClockMinutes = int64(math.MaxInt64 / time.Minute)
+)
+
 func parseClock(text string) (time.Duration, bool, error) {
 	if !strings.Contains(text, ":") {
 		return 0, false, nil
@@ -121,26 +132,82 @@ func parseClock(text string) (time.Duration, bool, error) {
 	if len(parts) != 2 && len(parts) != 3 {
 		return 0, true, fault.Errorf("%q is not a clock time such as 5:12 or 1:02:03", text)
 	}
-	var hours int
-	var err error
+	var hours int64
 	index := 0
 	if len(parts) == 3 {
-		hours, err = strconv.Atoi(parts[0])
-		if err != nil || hours < 0 {
+		parsedHours, ok := parseClockDigits(parts[0])
+		if !ok || parsedHours > maxClockHours {
 			return 0, true, fault.Errorf("%q is not a clock time", text)
 		}
+		hours = parsedHours
 		index = 1
 	}
-	minutes, err := strconv.Atoi(parts[index])
-	if err != nil || minutes < 0 || (len(parts) == 3 && minutes >= 60) {
+	minutes, ok := parseClockDigits(parts[index])
+	if !ok || (len(parts) == 3 && minutes >= 60) || (len(parts) == 2 && minutes > maxClockMinutes) {
 		return 0, true, fault.Errorf("%q is not a clock time", text)
 	}
-	seconds, err := strconv.ParseFloat(parts[index+1], 64)
-	if err != nil || seconds < 0 || seconds >= 60 {
+	secondsDuration, ok := parseClockSeconds(parts[index+1])
+	if !ok {
 		return 0, true, fault.Errorf("%q is not a clock time", text)
 	}
-	total := time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute + time.Duration(seconds*float64(time.Second))
+	total := time.Duration(hours) * time.Hour
+	minutesDuration := time.Duration(minutes) * time.Minute
+	if total > time.Duration(math.MaxInt64)-minutesDuration {
+		return 0, true, fault.Errorf("%q is not a clock time", text)
+	}
+	total += minutesDuration
+	if total > time.Duration(math.MaxInt64)-secondsDuration {
+		return 0, true, fault.Errorf("%q is not a clock time", text)
+	}
+	total += secondsDuration
 	return total, true, nil
+}
+
+func parseClockDigits(part string) (int64, bool) {
+	if part == "" {
+		return 0, false
+	}
+	for index := range len(part) {
+		if part[index] < '0' || part[index] > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.ParseInt(part, 10, 64)
+	if err != nil || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+func parseClockSeconds(part string) (time.Duration, bool) {
+	if part == "" {
+		return 0, false
+	}
+	hasDot := false
+	hasDigit := false
+	for index := range len(part) {
+		ch := part[index]
+		switch {
+		case ch >= '0' && ch <= '9':
+			hasDigit = true
+		case ch == '.' && !hasDot:
+			hasDot = true
+		default:
+			return 0, false
+		}
+	}
+	if !hasDigit {
+		return 0, false
+	}
+	seconds, err := strconv.ParseFloat(part, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds >= 60 {
+		return 0, false
+	}
+	duration := time.Duration(seconds * float64(time.Second))
+	if duration < 0 || duration >= time.Minute {
+		return 0, false
+	}
+	return duration, true
 }
 
 func splitAnchorOffset(text string) (string, time.Duration, bool) {

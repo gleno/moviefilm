@@ -3,6 +3,7 @@ package script
 import (
 	"encoding/json/v2"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -83,7 +84,7 @@ func ReadSoundCue(written string) (SoundCue, error) {
 			return SoundCue{}, fmt.Errorf("%q is neither a volume nor %s", option, waitWord)
 		case hasVolume:
 			return SoundCue{}, fmt.Errorf("has two volumes")
-		case volume <= 0 || volume > 1:
+		case math.IsNaN(volume) || math.IsInf(volume, 0) || volume <= 0 || volume > 1:
 			return SoundCue{}, fmt.Errorf("a volume is above 0 and at most 1")
 		default:
 			soundCue.Volume, hasVolume = volume, true

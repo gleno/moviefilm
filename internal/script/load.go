@@ -42,8 +42,9 @@ func Load(ctx context.Context, path string) (Script, error) {
 		return Script{}, fault.Wrap(err, "script: resolving")
 	}
 	loaded.config = config
+	loaded.readyForms = newReadyForms()
 	loaded.placeBeside(path)
-	if err := loaded.validate(ctx, written); err != nil {
+	if err := loaded.validate(ctx, sandbox, written); err != nil {
 		return Script{}, err
 	}
 	return loaded, nil
@@ -69,27 +70,33 @@ func (script Script) ReadStep(ctx context.Context, written string) (Step, error)
 	var problems []string
 	place := _Place{path: "step", problems: &problems}
 	reportUnknownKeys(place, _Written{node: node, shape: reflect.TypeFor[Step]()})
-	check := _Check{ctx: ctx, script: &script}
+	check := _Check{ctx: ctx, script: &script, sandbox: sandbox}
 	knownLayers := map[string]_SceneLayer{
-		BuiltinPointer: {name: BuiltinPointer, template: check.overlayTemplate(BuiltinPointer), isPointer: true},
+		BuiltinPointer: {name: BuiltinPointer, template: check.overlayTemplate(BuiltinPointer), isPointer: true, visible: true},
 	}
 	for _, overlay := range script.Moviefilm.Overlays {
-		knownLayers[overlay.Name] = _SceneLayer{name: overlay.Name, template: overlay.Template, isPointer: overlay.Name == BuiltinPointer}
+		knownLayers[overlay.Name] = _SceneLayer{name: overlay.Name, template: overlay.Template, isPointer: overlay.Name == BuiltinPointer, visible: true}
 	}
 	for _, scene := range script.Moviefilm.Scenes {
 		for _, layer := range scene.Layers {
 			name := layer.LayerName()
 			if layer.Browser != nil {
-				knownLayers[name] = _SceneLayer{name: name, isBrowser: true}
+				knownLayers[name] = _SceneLayer{name: name, isBrowser: true, visible: true}
 			} else if layer.Template != "" {
-				knownLayers[name] = _SceneLayer{name: name, template: layer.Template, isPointer: name == BuiltinPointer}
+				knownLayers[name] = _SceneLayer{name: name, template: layer.Template, isPointer: name == BuiltinPointer, visible: true}
 			}
 		}
 	}
-	sceneState := &_SceneCheck{hasBrowser: true, layers: knownLayers, hiddenArgs: map[string]map[string]any{}, revealed: map[string]bool{}}
-	check.step(place, sceneState, &step, false)
-	if step.Anchor != nil || step.Say != nil || len(step.Parallel) > 0 {
-		place.report("live /act accepts a single layer, play, wait or browser step")
+	sceneState := &_SceneCheck{
+		hasBrowser: true,
+		layers:     knownLayers,
+		hiddenArgs: map[string]map[string]any{},
+		revealed:   map[string]bool{},
+		seenMarks:  map[string]string{},
+	}
+	check.step(place, sceneState, &step, node, false)
+	if step.Anchor != nil || step.Say != nil || step.Play != nil || step.Parallel != nil {
+		place.report("live /act accepts a single layer, wait, click, type, key, scroll or open step")
 	}
 	if len(problems) > 0 {
 		return Step{}, fault.Errorf("%s", strings.Join(problems, "; "))
@@ -124,7 +131,15 @@ func parseWritten(text []byte) (*yaml.Node, error) {
 	return document.Content[0], nil
 }
 
+func derefNode(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
 func readKeysInOrder(mapping *yaml.Node) []string {
+	mapping = derefNode(mapping)
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
 	}
@@ -136,15 +151,24 @@ func readKeysInOrder(mapping *yaml.Node) []string {
 }
 
 func findMappingValue(mapping *yaml.Node, key string) *yaml.Node {
+	mapping = derefNode(mapping)
 	if mapping == nil || mapping.Kind != yaml.MappingNode {
 		return nil
 	}
 	for index := 0; index+1 < len(mapping.Content); index += 2 {
 		if mapping.Content[index].Value == key {
-			return mapping.Content[index+1]
+			return derefNode(mapping.Content[index+1])
 		}
 	}
 	return nil
+}
+
+func findSequenceItem(sequence *yaml.Node, index int) *yaml.Node {
+	sequence = derefNode(sequence)
+	if sequence == nil || sequence.Kind != yaml.SequenceNode || index < 0 || index >= len(sequence.Content) {
+		return nil
+	}
+	return derefNode(sequence.Content[index])
 }
 
 func (script *Script) placeBeside(path string) {

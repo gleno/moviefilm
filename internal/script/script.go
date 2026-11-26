@@ -10,7 +10,10 @@ import (
 	"github.com/gleno/jaml"
 )
 
-const BuiltinPointer = "pointer"
+const (
+	BuiltinPointer = "pointer"
+	BuiltinCaption = "__caption__"
+)
 
 type Script struct {
 	Config    map[string]*jaml.Expression `json:"config"`
@@ -20,9 +23,10 @@ type Script struct {
 	Templates map[string]Template         `json:"templates"`
 	Moviefilm Moviefilm                   `json:"moviefilm"`
 
-	config    map[string]any
-	directory string
-	path      string
+	config     map[string]any
+	readyForms *_ReadyForms
+	directory  string
+	path       string
 }
 
 func (script Script) Workshop() string { return filepath.Join(script.directory, ".moviefilm") }

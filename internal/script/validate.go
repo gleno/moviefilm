@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gleno/fault"
+	"github.com/gleno/jaml"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -23,8 +24,9 @@ func IsReservedIdentifier(name string) bool {
 }
 
 type _Check struct {
-	ctx    context.Context
-	script *Script
+	ctx     context.Context
+	script  *Script
+	sandbox *jaml.Sandbox
 }
 
 type _SceneLayer struct {
@@ -45,17 +47,17 @@ type _SceneCheck struct {
 	seenMarks  map[string]string
 }
 
-func (script *Script) validate(ctx context.Context, written *yaml.Node) error {
+func (script *Script) validate(ctx context.Context, sandbox *jaml.Sandbox, written *yaml.Node) error {
 	var problems []string
 	root := _Place{problems: &problems}
-	check := _Check{ctx: ctx, script: script}
+	check := _Check{ctx: ctx, script: script, sandbox: sandbox}
 
 	reportUnknownKeys(root, _Written{node: written, shape: reflect.TypeFor[Script]()})
-	check.setup(root.key("setup"))
+	check.setup(root.key("setup"), findMappingValue(written, "setup"))
 	check.voices(root.key("voices"))
 	check.sounds(root.key("sounds"))
 	check.templates(root.key("templates"))
-	check.moviefilm(root.key("moviefilm"))
+	check.moviefilm(root.key("moviefilm"), findMappingValue(written, "moviefilm"))
 
 	if len(problems) == 0 {
 		return nil
@@ -63,13 +65,50 @@ func (script *Script) validate(ctx context.Context, written *yaml.Node) error {
 	return fault.Errorf("script: %d problems\n  %s", len(problems), strings.Join(problems, "\n  "))
 }
 
-func (check _Check) setup(place _Place) {
+func (check _Check) setup(place _Place, setupNode *yaml.Node) {
 	for index, command := range check.script.Setup {
 		place := place.index(index)
 		place.requireText("cmd", command.CommandLine)
-		if command.Ready != nil && !command.Serve {
-			place.report("ready is for a command with serve")
+		if command.Ready != nil {
+			if !command.Serve {
+				place.report("ready is for a command with serve")
+			} else {
+				check.ready(place.key("ready"), command.Ready, findMappingValue(findSequenceItem(setupNode, index), "ready"))
+			}
 		}
+	}
+}
+
+func (check _Check) ready(place _Place, expression *jaml.Expression, written *yaml.Node) {
+	written = derefNode(written)
+	if written != nil {
+		if written.Kind != yaml.ScalarNode || written.Tag != "!!str" {
+			place.report("ready must be a non-empty text or a function")
+			return
+		}
+		if code, isWholeCode := extractJamlCode(written.Value); isWholeCode {
+			if isFunctionLiteral(check.ctx, check.sandbox, code) {
+				check.script.readyForms.markFunction(expression)
+				return
+			}
+		}
+	}
+	answer, err := jaml.Resolve[any](withConfig(check.ctx, check.script.config), expression)
+	if err != nil {
+		if written == nil && isThrownFromFunction(check.ctx, err) {
+			check.script.readyForms.markFunction(expression)
+			return
+		}
+		place.report("%v", err)
+		return
+	}
+	text, isString := answer.(string)
+	if !isString {
+		place.report("ready must be a non-empty text or a function")
+		return
+	}
+	if text == "" {
+		place.report("ready text is empty")
 	}
 }
 
@@ -83,7 +122,7 @@ func (check _Check) voices(place _Place) {
 		place.requireText("provider", voice.Provider)
 		place.requireText("model", voice.Model)
 		place.requireText("id", voice.Id)
-		if voice.Volume != nil && (*voice.Volume <= 0 || *voice.Volume > loudestVoice) {
+		if voice.Volume != nil && (math.IsNaN(*voice.Volume) || math.IsInf(*voice.Volume, 0) || *voice.Volume <= 0 || *voice.Volume > loudestVoice) {
 			place.key("volume").report("is not above 0 and at most %v", loudestVoice)
 		}
 		if voice.Default {
@@ -161,7 +200,7 @@ func (check _Check) overlayTemplate(name string) string {
 	return ""
 }
 
-func (check _Check) moviefilm(place _Place) {
+func (check _Check) moviefilm(place _Place, moviefilmNode *yaml.Node) {
 	moviefilm := &check.script.Moviefilm
 	place.requirePositive("fps", moviefilm.FramesPerSecond)
 	check.size(place.key("size"), moviefilm.Size)
@@ -175,12 +214,13 @@ func (check _Check) moviefilm(place _Place) {
 		place.report("scenes are missing")
 		return
 	}
+	scenesNode := findMappingValue(moviefilmNode, "scenes")
 	seenMarks := map[string]string{}
 	var previousLayers map[string]_SceneLayer
 	for index := range moviefilm.Scenes {
 		scene := &moviefilm.Scenes[index]
 		scenePlace := place.key("scenes").index(index)
-		previousLayers = check.scene(scenePlace, scene, overlays, previousLayers, seenMarks)
+		previousLayers = check.scene(scenePlace, scene, findSequenceItem(scenesNode, index), overlays, previousLayers, seenMarks)
 	}
 }
 
@@ -205,6 +245,9 @@ func (check _Check) overlays(place _Place, overlays []Layer) map[string]_SceneLa
 		}
 		itemPlace.requireText("name", overlay.Name)
 		if overlay.Name != "" {
+			if overlay.Name == BuiltinCaption {
+				itemPlace.key("name").report("%q is a reserved layer name", overlay.Name)
+			}
 			if seen[overlay.Name] {
 				itemPlace.key("name").report("duplicate overlay %q", overlay.Name)
 			}
@@ -253,7 +296,7 @@ func (check _Check) audioMap(place _Place, tracks map[string]AudioSetting, allow
 		}
 		track := *setting.Track
 		check.sound(trackPlace.key("sound"), track.Sound)
-		if loudness := track.Loudness(); loudness <= 0 || loudness > 1 {
+		if loudness := track.Loudness(); math.IsNaN(loudness) || math.IsInf(loudness, 0) || loudness <= 0 || loudness > 1 {
 			trackPlace.key("volume").report("is not above 0 and at most 1")
 		}
 		if track.End != "" {
@@ -284,7 +327,7 @@ func (check _Check) identifier(place _Place, name string, seenMarks map[string]s
 	seenMarks[name] = place.path
 }
 
-func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_SceneLayer, previousLayers map[string]_SceneLayer, seenMarks map[string]string) map[string]_SceneLayer {
+func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, overlays map[string]_SceneLayer, previousLayers map[string]_SceneLayer, seenMarks map[string]string) map[string]_SceneLayer {
 	if scene.Id != "" {
 		check.identifier(place.key("id"), scene.Id, seenMarks)
 	}
@@ -293,14 +336,14 @@ func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_Scene
 	}
 	check.audioMap(place.key("audio"), scene.Audio, true)
 
+	layersNode := findMappingValue(sceneNode, "layers")
 	sceneLayers := map[string]_SceneLayer{}
-	hiddenArgs := map[string]map[string]any{}
 	seenInScene := map[string]bool{}
 	browserCount := 0
 
 	for index, layer := range scene.Layers {
 		layerPlace := place.key("layers").index(index)
-		resolved, ok := check.layerDeclaration(layerPlace, layer, previousLayers, seenInScene)
+		resolved, ok := check.layerDeclaration(layerPlace, layer, findSequenceItem(layersNode, index), overlays, previousLayers, seenInScene)
 		if !ok {
 			continue
 		}
@@ -308,21 +351,19 @@ func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_Scene
 			browserCount++
 		}
 		sceneLayers[resolved.name] = resolved
-		if !resolved.isBrowser && !resolved.visible {
-			hiddenArgs[resolved.name] = maps.Clone(resolved.arguments)
-		}
 	}
 	if browserCount > 1 {
 		place.key("layers").report("a scene declares at most one browser layer")
 	}
 
 	allLayers := maps.Clone(overlays)
-	for name, overlay := range overlays {
-		if !overlay.visible && overlay.template != "" {
-			hiddenArgs[name] = maps.Clone(overlay.arguments)
+	maps.Copy(allLayers, sceneLayers)
+	hiddenArgs := map[string]map[string]any{}
+	for name, layer := range allLayers {
+		if !layer.isBrowser && !layer.visible && layer.template != "" {
+			hiddenArgs[name] = maps.Clone(layer.arguments)
 		}
 	}
-	maps.Copy(allLayers, sceneLayers)
 
 	for index, layer := range scene.Layers {
 		layerPlace := place.key("layers").index(index)
@@ -332,6 +373,8 @@ func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_Scene
 				layerPlace.key("in").report("%q is not \"<layer> <selector>\"", *layer.In)
 			} else if target, exists := sceneLayers[targetLayer]; !exists || target.isBrowser {
 				layerPlace.key("in").report("no template layer named %q in this scene", targetLayer)
+			} else if !target.visible {
+				layerPlace.key("in").report("target layer %q must be visible", targetLayer)
 			}
 		}
 		if layer.Place != nil {
@@ -347,13 +390,21 @@ func (check _Check) scene(place _Place, scene *Scene, overlays map[string]_Scene
 		seenMarks:  seenMarks,
 	}
 
+	stepsNode := findMappingValue(sceneNode, "steps")
 	for index := range scene.Steps {
-		check.step(place.key("steps").index(index), sceneState, &scene.Steps[index], false)
+		check.step(place.key("steps").index(index), sceneState, &scene.Steps[index], findSequenceItem(stepsNode, index), false)
+	}
+	for name, updated := range sceneState.layers {
+		if _, inScene := sceneLayers[name]; inScene {
+			sceneLayers[name] = updated
+		} else if _, inOverlays := overlays[name]; inOverlays {
+			overlays[name] = updated
+		}
 	}
 	return sceneLayers
 }
 
-func (check _Check) layerDeclaration(place _Place, layer Layer, previousLayers map[string]_SceneLayer, seenInScene map[string]bool) (_SceneLayer, bool) {
+func (check _Check) layerDeclaration(place _Place, layer Layer, layerNode *yaml.Node, overlays map[string]_SceneLayer, previousLayers map[string]_SceneLayer, seenInScene map[string]bool) (_SceneLayer, bool) {
 	if layer.Keep != "" {
 		if layer.Name != "" || layer.Template != "" || layer.Browser != nil {
 			place.report("a kept layer does not declare name, template or browser")
@@ -368,9 +419,13 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, previousLayers m
 			return _SceneLayer{}, false
 		}
 		resolved := prior
+		resolved.arguments = maps.Clone(prior.arguments)
 		if prior.isBrowser {
 			if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil {
 				place.report("a kept browser layer does not carry args, state, show or place")
+			}
+			if layer.Ready != nil {
+				check.ready(place.key("ready"), layer.Ready, findMappingValue(layerNode, "ready"))
 			}
 			return resolved, true
 		}
@@ -400,6 +455,11 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, previousLayers m
 
 	place.requireText("name", layer.Name)
 	if layer.Name != "" {
+		if layer.Name == BuiltinCaption {
+			place.key("name").report("%q is a reserved layer name", layer.Name)
+		} else if overlay, collides := overlays[layer.Name]; collides && !overlay.isPointer {
+			place.key("name").report("layer %q collides with a film-wide overlay", layer.Name)
+		}
 		if seenInScene[layer.Name] {
 			place.key("name").report("duplicate layer %q in this scene", layer.Name)
 		}
@@ -411,6 +471,9 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, previousLayers m
 	})
 	if layer.Browser != nil {
 		place.key("browser").requireText("url", layer.Browser.Url)
+		if layer.Browser.Ready != nil {
+			check.ready(place.key("browser").key("ready"), layer.Browser.Ready, findMappingValue(findMappingValue(layerNode, "browser"), "ready"))
+		}
 		if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil || layer.Ready != nil {
 			place.report("a new browser layer puts ready inside browser and carries no args, state, show or place")
 		}
@@ -509,7 +572,7 @@ type _BranchUsage struct {
 	says    []*SayStep
 }
 
-func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, insideParallel bool) _BranchUsage {
+func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode *yaml.Node, insideParallel bool) _BranchUsage {
 	declared := map[string]bool{
 		"anchor":   step.Anchor != nil,
 		"layer":    step.Layer != nil,
@@ -544,7 +607,7 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, insidePar
 	case step.Play != nil:
 		playPlace := place.key("play")
 		check.sound(playPlace.key("sound"), step.Play.Sound)
-		if loudness := step.Play.Loudness(); loudness <= 0 || loudness > 1 {
+		if loudness := step.Play.Loudness(); math.IsNaN(loudness) || math.IsInf(loudness, 0) || loudness <= 0 || loudness > 1 {
 			playPlace.key("volume").report("is not above 0 and at most 1")
 		}
 
@@ -570,6 +633,7 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, insidePar
 			if !scene.hasBrowser {
 				place.key("wait").report("ready needs a browser layer in this scene")
 			}
+			check.ready(place.key("wait").key("ready"), wait.Ready, findMappingValue(findMappingValue(stepNode, "wait"), "ready"))
 		}
 		step.resolvedWait = &wait
 		step.act = wait
@@ -627,11 +691,18 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, insidePar
 			return usage
 		}
 		place.key("open").requireText("url", openStep.Url)
+		if openStep.Ready != nil {
+			check.ready(place.key("open").key("ready"), openStep.Ready, findMappingValue(findMappingValue(stepNode, "open"), "ready"))
+		}
 		step.resolvedOpen = &openStep
 		step.act = OpenPage{Url: openStep.Url, Ready: openStep.Ready}
 
 	case step.Parallel != nil:
-		usage = check.parallel(place.key("parallel"), scene, step.Parallel)
+		if insideParallel {
+			place.key("parallel").report("parallel cannot be nested inside parallel")
+		} else {
+			usage = check.parallel(place.key("parallel"), scene, step.Parallel, findMappingValue(stepNode, "parallel"))
+		}
 	}
 	return usage
 }
@@ -665,13 +736,19 @@ func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
 			if update.State != "" && !slices.Contains(template.States, update.State) {
 				place.key("state").report("the template declares no state %q", update.State)
 			}
+			merged := maps.Clone(target.arguments)
 			if !target.visible && !scene.revealed[update.Name] {
-				merged := maps.Clone(scene.hiddenArgs[update.Name])
-				if merged == nil {
-					merged = map[string]any{}
+				if hidden, hasHidden := scene.hiddenArgs[update.Name]; hasHidden {
+					merged = maps.Clone(hidden)
 				}
-				maps.Copy(merged, update.Arguments)
-				scene.hiddenArgs[update.Name] = merged
+			}
+			if merged == nil && len(update.Arguments) > 0 {
+				merged = map[string]any{}
+			}
+			maps.Copy(merged, update.Arguments)
+			target.arguments = merged
+			if !target.visible && !scene.revealed[update.Name] {
+				scene.hiddenArgs[update.Name] = maps.Clone(merged)
 				if update.Show != nil && *update.Show {
 					check.requiredArguments(place.key("args"), template, merged)
 					scene.revealed[update.Name] = true
@@ -679,10 +756,17 @@ func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
 			}
 		}
 	}
+	if update.Show != nil {
+		target.visible = *update.Show
+		if *update.Show {
+			scene.revealed[update.Name] = true
+		}
+	}
+	scene.layers[update.Name] = target
 	step.act = UpdateLayerAct{Update: update}
 }
 
-func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch) _BranchUsage {
+func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch, parallelNode *yaml.Node) _BranchUsage {
 	if len(branches) == 0 {
 		place.report("parallel needs at least one branch")
 		return _BranchUsage{}
@@ -696,6 +780,8 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 	for index := range branches {
 		branch := &branches[index]
 		branchPlace := place.index(index)
+		branchNode := findSequenceItem(parallelNode, index)
+		stepsNode := findMappingValue(branchNode, "steps")
 		hasSingleVerb := branch.Step.hasAnyVerb()
 		switch {
 		case len(branch.Steps) > 0 && hasSingleVerb:
@@ -710,7 +796,11 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 		}
 		branchUsage := _BranchUsage{layers: map[string]bool{}}
 		for stepIndex := range branch.Steps {
-			stepUsage := check.step(branchPlace.index(stepIndex), scene, &branch.Steps[stepIndex], true)
+			stepNode := branchNode
+			if stepsNode != nil {
+				stepNode = findSequenceItem(stepsNode, stepIndex)
+			}
+			stepUsage := check.step(branchPlace.index(stepIndex), scene, &branch.Steps[stepIndex], stepNode, true)
 			branchUsage.speaks = branchUsage.speaks || stepUsage.speaks
 			branchUsage.browser = branchUsage.browser || stepUsage.browser
 			branchUsage.says = append(branchUsage.says, stepUsage.says...)
@@ -746,7 +836,13 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 	}
 
 	for index, branch := range branches {
-		checkAloudInParallel(place.index(index), branch, combined.says)
+		var siblingSays []*SayStep
+		for otherIndex, otherUsage := range branchUsages {
+			if otherIndex != index {
+				siblingSays = append(siblingSays, otherUsage.says...)
+			}
+		}
+		checkAloudInParallel(place.index(index), branch, siblingSays)
 	}
 	return combined
 }
@@ -790,7 +886,8 @@ func (check _Check) size(place _Place, size Size) {
 }
 
 func checkPicture(place _Place, moviefilm Moviefilm) {
-	if moviefilm.PixelDensity() <= 0 {
+	density := moviefilm.PixelDensity()
+	if math.IsNaN(density) || math.IsInf(density, 0) || density <= 0 {
 		place.key("density").report("is not above 0")
 		return
 	}
@@ -806,7 +903,13 @@ func checkPicture(place _Place, moviefilm Moviefilm) {
 const pixelSlack = 1e-6
 
 func isWholeAndEven(pixels float64) bool {
+	if math.IsNaN(pixels) || math.IsInf(pixels, 0) {
+		return false
+	}
 	whole := math.Round(pixels)
+	if whole < 2 || whole > float64(math.MaxInt/2) {
+		return false
+	}
 	return math.Abs(pixels-whole) < pixelSlack && int(whole)%2 == 0
 }
 

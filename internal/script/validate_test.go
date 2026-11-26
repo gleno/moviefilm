@@ -170,3 +170,185 @@ func TestPerScenePointerOverrideValidates(test *testing.T) {
 	)
 	mustLoadScript(test, edited)
 }
+
+func TestParallelRejectsNestingAndSameBranchSayForTypeAloud(test *testing.T) {
+	nested := strings.Replace(minimalScript,
+		`- key: Enter`,
+		"- parallel:\n                    - wait: 100ms",
+		1,
+	)
+	if _, err := loadScript(test, nested); err == nil || !strings.Contains(err.Error(), "nested") {
+		test.Fatalf("nested parallel error = %v, want nested parallel error", err)
+	}
+
+	sameBranch := strings.Replace(minimalScript,
+		`- parallel:
+            - say: "The official types the idea <bang> in plain words."
+            - steps:
+                - layer: {name: pointer, show: true, at: "app [data-testid=idea-input]"}
+                - play: bang:0.4
+                - click: "[data-testid=idea-input]"
+                - type: "We extend parental leave."
+                - key: Enter`,
+		`- parallel:
+            - steps:
+                - type: {text: "We extend parental leave.", aloud: true}
+                - say: "The official types the idea in plain words."
+            - wait: 1s`,
+		1,
+	)
+	if _, err := loadScript(test, sameBranch); err == nil || !strings.Contains(err.Error(), "sibling say") {
+		test.Fatalf("same-branch type aloud error = %v, want sibling say error", err)
+	}
+}
+
+func TestCrossSceneHiddenArgsAndOverlayStatePropagateAcrossScenes(test *testing.T) {
+	keepAfterHiddenArg := strings.Replace(minimalScript,
+		`- layer: {name: callout, show: true, args: {text: Three clarifying questions}}`,
+		`- layer: {name: callout, args: {text: Three clarifying questions}}`,
+		1,
+	)
+	keepAfterHiddenArg = strings.Replace(keepAfterHiddenArg,
+		`- keep: frame`,
+		"- keep: frame\n        - keep: callout\n          show: true",
+		1,
+	)
+	mustLoadScript(test, keepAfterHiddenArg)
+
+	keepAfterReveal := strings.Replace(minimalScript,
+		`- keep: frame`,
+		"- keep: frame\n        - keep: callout",
+		1,
+	)
+	keepAfterReveal = strings.Replace(keepAfterReveal,
+		`- scroll: "[data-testid=done]"`,
+		"- layer: {name: callout, show: true}\n        - scroll: \"[data-testid=done]\"",
+		1,
+	)
+	mustLoadScript(test, keepAfterReveal)
+
+	overlayAcrossScenes := strings.Replace(minimalScript,
+		"      show: false",
+		"      show: false\n    - name: badge\n      template: callout\n      show: false",
+		1,
+	)
+	overlayAcrossScenes = strings.Replace(overlayAcrossScenes,
+		`- wait: 2s`,
+		"- layer: {name: badge, args: {text: Live}}\n        - wait: 2s",
+		1,
+	)
+	overlayAcrossScenes = strings.Replace(overlayAcrossScenes,
+		`- scroll: "[data-testid=done]"`,
+		"- layer: {name: badge, show: true}\n        - scroll: \"[data-testid=done]\"",
+		1,
+	)
+	mustLoadScript(test, overlayAcrossScenes)
+
+	overlayStillMissingArgs := strings.Replace(minimalScript,
+		"      show: false",
+		"      show: false\n    - name: badge\n      template: callout\n      show: false",
+		1,
+	)
+	overlayStillMissingArgs = strings.Replace(overlayStillMissingArgs,
+		`- scroll: "[data-testid=done]"`,
+		"- layer: {name: badge, show: true}\n        - scroll: \"[data-testid=done]\"",
+		1,
+	)
+	if _, err := loadScript(test, overlayStillMissingArgs); err == nil || !strings.Contains(err.Error(), "text is missing") {
+		test.Fatalf("overlay missing required args error = %v, want text is missing", err)
+	}
+
+	hiddenBeforeKeepIn := strings.Replace(minimalScript,
+		`- wait: 2s
+        - anchor: callout-in`,
+		"- layer: {name: frame, show: false}\n        - wait: 2s\n        - anchor: callout-in",
+		1,
+	)
+	hiddenBeforeKeepIn = strings.Replace(hiddenBeforeKeepIn,
+		`- keep: app`,
+		"- keep: app\n          in: \"frame #viewport\"",
+		1,
+	)
+	if _, err := loadScript(test, hiddenBeforeKeepIn); err == nil || !strings.Contains(err.Error(), "visible") {
+		test.Fatalf("kept hidden frame targeted by in error = %v, want visible error", err)
+	}
+}
+
+func TestReadyValidationRejectsInvalidValuesAcrossAllSites(test *testing.T) {
+	for _, badCase := range []struct {
+		name     string
+		old, new string
+	}{
+		{"setup empty string", `ready: "listening on"`, `ready: ""`},
+		{"setup literal bool", `ready: "listening on"`, `ready: true`},
+		{"setup expression bool", `ready: "listening on"`, `ready: ${ false }`},
+		{"setup number", `ready: "listening on"`, `ready: 123`},
+		{"setup mapping", `ready: "listening on"`, `ready: {a: 1}`},
+		{"setup sequence", `ready: "listening on"`, `ready: [a, b]`},
+		{"browser empty string", `ready: "[data-testid=board]"`, `ready: ""`},
+		{"browser literal bool", `ready: "[data-testid=board]"`, `ready: true`},
+		{"browser number", `ready: "[data-testid=board]"`, `ready: 42`},
+		{"kept browser empty string", `ready: "[data-testid=done]"`, `ready: ""`},
+		{"kept browser literal bool", `ready: "[data-testid=done]"`, `ready: false`},
+		{"kept browser sequence", `ready: "[data-testid=done]"`, `ready: [one]`},
+		{"wait empty string", `ready: "[data-testid=box-objective]"`, `ready: ""`},
+		{"wait literal bool", `ready: "[data-testid=box-objective]"`, `ready: true`},
+		{"wait mapping", `ready: "[data-testid=box-objective]"`, `ready: {ok: true}`},
+		{"open empty string", `open: ${config.base + "/ideas"}`, `open: {url: "${{ config.base }}/ideas", ready: ""}`},
+		{"open literal bool", `open: ${config.base + "/ideas"}`, `open: {url: "${{ config.base }}/ideas", ready: true}`},
+		{"open number", `open: ${config.base + "/ideas"}`, `open: {url: "${{ config.base }}/ideas", ready: 99}`},
+	} {
+		test.Run(badCase.name, func(test *testing.T) {
+			if !strings.Contains(minimalScript, badCase.old) {
+				test.Fatalf("fixture missing %q", badCase.old)
+			}
+			edited := strings.Replace(minimalScript, badCase.old, badCase.new, 1)
+			if _, err := loadScript(test, edited); err == nil {
+				test.Fatalf("expected validation error for %s, got nil", badCase.name)
+			}
+		})
+	}
+}
+
+func TestLayerInHiddenTargetAndOverlayOrCaptionCollisionsAreRejected(test *testing.T) {
+	hiddenIn := strings.Replace(minimalScript,
+		"        - name: frame\n          template: window\n          args: {title: Hello}",
+		"        - name: frame\n          template: window\n          args: {title: Hello}\n          show: false",
+		1,
+	)
+	if _, err := loadScript(test, hiddenIn); err == nil || !strings.Contains(err.Error(), "visible") {
+		test.Fatalf("in hidden target error = %v, want visible error", err)
+	}
+
+	overlayCollision := strings.Replace(minimalScript,
+		"      show: false",
+		"      show: false\n    - name: watermark\n      template: callout\n      args: {text: Demo}",
+		1,
+	)
+	overlayCollision = strings.Replace(overlayCollision,
+		"- name: frame",
+		"- name: watermark\n          template: window\n        - name: frame",
+		1,
+	)
+	if _, err := loadScript(test, overlayCollision); err == nil || !strings.Contains(err.Error(), "overlay") {
+		test.Fatalf("overlay collision error = %v, want overlay collision error", err)
+	}
+
+	captionScene := strings.Replace(minimalScript,
+		"- name: frame",
+		"- name: __caption__\n          template: window\n        - name: frame",
+		1,
+	)
+	if _, err := loadScript(test, captionScene); err == nil || !strings.Contains(err.Error(), "__caption__") {
+		test.Fatalf("reserved caption scene layer error = %v, want reserved error", err)
+	}
+
+	captionOverlay := strings.Replace(minimalScript,
+		"      show: false",
+		"      show: false\n    - name: __caption__\n      template: callout\n      args: {text: Hi}",
+		1,
+	)
+	if _, err := loadScript(test, captionOverlay); err == nil || !strings.Contains(err.Error(), "__caption__") {
+		test.Fatalf("reserved caption overlay error = %v, want reserved error", err)
+	}
+}

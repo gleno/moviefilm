@@ -1,12 +1,15 @@
 package script
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gleno/jaml"
 )
 
 const minimalScript = `
@@ -279,5 +282,120 @@ func TestReadsSayMarksAndLetters(test *testing.T) {
 	}
 	if !slices.Equal(LettersSaid("[excited] Hi!"), []int{10, 11}) {
 		test.Fatalf("letters = %v", LettersSaid("[excited] Hi!"))
+	}
+}
+
+func TestReadStepRejectsUnsupportedLiveVerbsWithoutPanickingAndValidatesLiveLayers(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
+
+	for _, rejected := range []string{
+		`{anchor: "mark"}`,
+		`{say: "hello"}`,
+		`{play: "bang"}`,
+		`{parallel: [{wait: 1s}]}`,
+	} {
+		_, err := loaded.ReadStep(test.Context(), rejected)
+		if err == nil {
+			test.Errorf("ReadStep(%s) succeeded, want error", rejected)
+			continue
+		}
+		for _, verb := range []string{"layer", "wait", "click", "type", "key", "scroll", "open"} {
+			if !strings.Contains(err.Error(), verb) {
+				test.Errorf("ReadStep(%s) error %q does not name supported verb %q", rejected, err.Error(), verb)
+			}
+		}
+	}
+
+	if _, err := loaded.ReadStep(test.Context(), `{layer: {name: main, show: true}}`); err != nil {
+		test.Fatalf("ReadStep live layer show without initial required args failed: %v", err)
+	}
+	if _, err := loaded.ReadStep(test.Context(), `{layer: {name: main, show: true, args: {title: 123}}}`); err == nil {
+		test.Fatalf("ReadStep should still reject wrong argument type")
+	}
+	if _, err := loaded.ReadStep(test.Context(), `{layer: {name: main, state: nonexistent}}`); err == nil {
+		test.Fatalf("ReadStep should still reject undeclared state")
+	}
+}
+
+func TestReadSoundCueRejectsNaNAndInfiniteVolumes(test *testing.T) {
+	for _, written := range []string{"bang:NaN", "bang:nan", "bang:Inf", "bang:+Inf", "bang:-Inf"} {
+		if cue, err := ReadSoundCue(written); err == nil {
+			test.Errorf("ReadSoundCue(%q) = %+v, want error", written, cue)
+		}
+	}
+	if _, err := ReadSay("Hello <bang:NaN> world."); err == nil {
+		test.Fatalf("ReadSay should reject NaN volume")
+	}
+}
+
+func TestWithOverridesRejectsNaNInfiniteTinyAndOverflowingDensity(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
+	for _, density := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), 1e-12, 1e20, 1e300} {
+		value := density
+		if overridden, err := loaded.Moviefilm.WithOverrides(&value, nil); err == nil {
+			test.Errorf("WithOverrides(%v) = %+v, want error", density, overridden)
+		}
+	}
+}
+
+func TestReadyTextAndIsReadyRejectEmptyTextAndSupportBrowserUrlPredicates(test *testing.T) {
+	edited := strings.Replace(minimalScript,
+		`ready: "[data-testid=board]"`,
+		`ready: '${ (text, url) => new URL(url).pathname === "/done" }'`,
+		1,
+	)
+	edited = strings.Replace(edited,
+		`ready: "[data-testid=done]"`,
+		`ready: ${ (text, url) => new URL(url).pathname === "/done" }`,
+		1,
+	)
+	loaded := mustLoadScript(test, edited)
+
+	selector, isText, err := loaded.ReadyText(test.Context(), loaded.Moviefilm.Scenes[1].Layers[1].Browser.Ready)
+	if err != nil || isText || selector != "" {
+		test.Fatalf("ReadyText(URL predicate) = %q, %v, %v; want empty, false, nil", selector, isText, err)
+	}
+	selector, isText, err = loaded.ReadyText(test.Context(), loaded.Moviefilm.Scenes[2].Layers[1].Ready)
+	if err != nil || isText || selector != "" {
+		test.Fatalf("ReadyText(kept URL predicate) = %q, %v, %v; want empty, false, nil", selector, isText, err)
+	}
+
+	liveStep, err := loaded.ReadStep(test.Context(), `{wait: {ready: '${ (text, url) => new URL(url).pathname === "/done" }'}}`)
+	if err != nil {
+		test.Fatalf("ReadStep with URL predicate failed: %v", err)
+	}
+	if selector, isText, err := loaded.ReadyText(test.Context(), liveStep.ResolvedWait().Ready); err != nil || isText || selector != "" {
+		test.Fatalf("ReadyText(live URL predicate) = %q, %v, %v; want empty, false, nil", selector, isText, err)
+	}
+
+	sandbox, err := jaml.MakeTrustedSandbox(test.Context())
+	if err != nil {
+		test.Fatal(err)
+	}
+	emptyExpr, err := sandbox.MakeExpressionFromJaml(test.Context(), `""`)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, _, err := loaded.ReadyText(test.Context(), emptyExpr); err == nil {
+		test.Fatalf("ReadyText should reject empty string")
+	}
+	if _, err := loaded.IsReady(test.Context(), emptyExpr, "anything"); err == nil {
+		test.Fatalf("IsReady should reject empty string")
+	}
+
+	standalonePredicate, err := sandbox.MakeExpression(test.Context(), `(text, url) => new URL(url).pathname === "/done"`)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if selector, isText, err := loaded.ReadyText(test.Context(), standalonePredicate); err != nil || isText || selector != "" {
+		test.Fatalf("ReadyText(standalone URL predicate) = %q, %v, %v; want empty, false, nil", selector, isText, err)
+	}
+
+	brokenExpr, err := sandbox.MakeExpression(test.Context(), `nonexistentIdentifier`)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, _, err := loaded.ReadyText(test.Context(), brokenExpr); err == nil {
+		test.Fatalf("ReadyText should return error for non-function throwing expression")
 	}
 }

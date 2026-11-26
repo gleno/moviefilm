@@ -25,6 +25,7 @@ func (shell _Shell) command(commandLine string) *exec.Cmd {
 	command.Dir = shell.directory
 	command.Env = shell.environment
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.WaitDelay = waitDelay
 	return command
 }
 
@@ -44,14 +45,19 @@ func Start(ctx context.Context) (context.Context, func(), error) {
 	})
 	shell := _Shell{directory: filepath.Dir(loaded.Workshop()), environment: os.Environ()}
 	for index, command := range loaded.Setup {
+		if ctx.Err() != nil {
+			cause := context.Cause(ctx)
+			stop()
+			return ctx, stop, cause
+		}
 		for name, value := range command.Environment {
 			shell.environment = append(shell.environment, name+"="+value)
 		}
 		place := fmt.Sprintf("setup[%d]", index)
 		if !command.Serve {
-			if output, err := shell.command(command.CommandLine).CombinedOutput(); err != nil {
+			if err := runCommand(ctx, shell.command(command.CommandLine), place); err != nil {
 				stop()
-				return ctx, stop, fault.Wrapf(err, "%s: %s", place, output)
+				return ctx, stop, err
 			}
 			continue
 		}
@@ -67,7 +73,41 @@ func Start(ctx context.Context) (context.Context, func(), error) {
 		}
 		go servedGroup.interruptWhenEnded(served, interrupt)
 	}
+	if ctx.Err() != nil {
+		cause := context.Cause(ctx)
+		stop()
+		return ctx, stop, cause
+	}
 	return ctx, stop, nil
+}
+
+func runCommand(ctx context.Context, process *exec.Cmd, place string) error {
+	output := newOutput()
+	stream := _Stream{output: output, written: &output.stdout}
+	process.Stdout = stream
+	process.Stderr = stream
+	if process.WaitDelay == 0 {
+		process.WaitDelay = waitDelay
+	}
+	if err := process.Start(); err != nil {
+		return fault.Wrap(err, place)
+	}
+	var waitErr error
+	ended := make(chan struct{})
+	go func() {
+		waitErr = process.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		if waitErr != nil {
+			return fault.Wrapf(waitErr, "%s: %s", place, output.read())
+		}
+		return nil
+	case <-ctx.Done():
+		terminateProcessGroup(process.Process.Pid, ended, endingGrace)
+		return context.Cause(ctx)
+	}
 }
 
 func (servedGroup *_ServedGroup) add(served *_Served) {
@@ -79,8 +119,9 @@ func (servedGroup *_ServedGroup) add(served *_Served) {
 func (servedGroup *_ServedGroup) interruptWhenEnded(served *_Served, interrupt context.CancelCauseFunc) {
 	<-served.ended
 	servedGroup.lock.Lock()
-	defer servedGroup.lock.Unlock()
-	if !servedGroup.isStopping {
+	stopping := servedGroup.isStopping
+	servedGroup.lock.Unlock()
+	if !stopping {
 		interrupt(fault.Errorf("%s: the served command ended:\n%s", served.place, served.output.read()))
 	}
 }

@@ -62,3 +62,50 @@ func TestParseRangeAcceptsIntervalsRelativeEndsAndSceneIds(test *testing.T) {
 		test.Fatalf("bare reserved name should be rejected as scene range")
 	}
 }
+
+func TestParsePointRejectsMalformedAndOverflowingClockTimes(test *testing.T) {
+	for _, written := range []string{
+		"0:NaN",
+		"0:Inf",
+		"0:-Inf",
+		"+1:02",
+		"-1:02",
+		"1:+02",
+		"1:02:+03",
+		"1:02:-0",
+		"0:1e1",
+		"0:1E1",
+		"2562048:00:00",
+		"2562047:47:17",
+		"153722868:00",
+		"99999999999999999999:00",
+	} {
+		if point, err := ParsePoint(written); err == nil {
+			test.Errorf("ParsePoint(%q) = %+v, want error", written, point)
+		}
+	}
+}
+
+func TestParseRangeTrimsSpacesAndRejectsZeroRelativeOrHereEnd(test *testing.T) {
+	got, err := ParseRange(" callout .. +4s ")
+	if err != nil || got.From == nil || got.From.Anchor != "callout" || got.RelativeTo == nil || *got.RelativeTo != 4*time.Second {
+		test.Fatalf("trimmed relative range = %+v, %v", got, err)
+	}
+
+	got, err = ParseRange(" .. 10s ")
+	if err != nil || got.From != nil || got.To == nil || got.To.Offset != 10*time.Second {
+		test.Fatalf("trimmed open start range = %+v, %v", got, err)
+	}
+
+	for _, bad := range []string{
+		"callout..+0s",
+		"callout..+0ms",
+		"callout..here",
+		"callout..here+1s",
+		"..here",
+	} {
+		if parsed, err := ParseRange(bad); err == nil {
+			test.Errorf("ParseRange(%q) = %+v, want error", bad, parsed)
+		}
+	}
+}

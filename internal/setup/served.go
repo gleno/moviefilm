@@ -3,7 +3,6 @@ package setup
 import (
 	"context"
 	"os/exec"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -14,7 +13,11 @@ import (
 	"github.com/gleno/moviefilm/internal/script"
 )
 
-const endingGrace = 5 * time.Second
+const (
+	endingGrace    = 5 * time.Second
+	waitDelay      = time.Second
+	maxOutputBytes = 256 << 10
+)
 
 type _Served struct {
 	place   string
@@ -24,9 +27,12 @@ type _Served struct {
 }
 
 func serve(process *exec.Cmd, place string) (*_Served, error) {
-	served := &_Served{place: place, process: process, output: &_Output{grew: make(chan struct{}, 1)}, ended: make(chan struct{})}
+	served := &_Served{place: place, process: process, output: newOutput(), ended: make(chan struct{})}
 	process.Stdout = _Stream{output: served.output, written: &served.output.stdout}
 	process.Stderr = _Stream{output: served.output, written: &served.output.stderr}
+	if process.WaitDelay == 0 {
+		process.WaitDelay = waitDelay
+	}
 	if err := process.Start(); err != nil {
 		return nil, fault.Wrap(err, place)
 	}
@@ -43,9 +49,7 @@ func (served *_Served) awaitReady(ctx context.Context, command script.Command) e
 	}
 	loaded := ioc.GetProvided[script.Script](ctx)
 	for {
-		served.output.lock.Lock()
-		stdout, stderr := served.output.stdout.String(), served.output.stderr.String()
-		served.output.lock.Unlock()
+		stdout, stderr := served.output.readStreams()
 		isReady, err := loaded.IsReady(ctx, command.Ready, stdout, stderr)
 		if err != nil {
 			return fault.Wrap(err, served.place+".ready")
@@ -64,38 +68,91 @@ func (served *_Served) awaitReady(ctx context.Context, command script.Command) e
 }
 
 func (served *_Served) end() {
-	syscall.Kill(-served.process.Process.Pid, syscall.SIGTERM)
-	grace := time.NewTimer(endingGrace)
+	terminateProcessGroup(served.process.Process.Pid, served.ended, endingGrace)
+}
+
+func terminateProcessGroup(pid int, ended <-chan struct{}, graceDuration time.Duration) {
+	select {
+	case <-ended:
+		return
+	default:
+	}
+	syscall.Kill(-pid, syscall.SIGTERM)
+	grace := time.NewTimer(graceDuration)
 	defer grace.Stop()
 	select {
-	case <-served.ended:
+	case <-ended:
 	case <-grace.C:
-		syscall.Kill(-served.process.Process.Pid, syscall.SIGKILL)
-		<-served.ended
+		select {
+		case <-ended:
+			return
+		default:
+		}
+		syscall.Kill(-pid, syscall.SIGKILL)
+		<-ended
 	}
+}
+
+type _TailBuffer struct {
+	data  []byte
+	limit int
+}
+
+func (buffer *_TailBuffer) write(chunk []byte) {
+	if buffer.limit <= 0 {
+		return
+	}
+	if len(chunk) >= buffer.limit {
+		buffer.data = append(buffer.data[:0], chunk[len(chunk)-buffer.limit:]...)
+		return
+	}
+	overflow := len(buffer.data) + len(chunk) - buffer.limit
+	if overflow > 0 {
+		copy(buffer.data, buffer.data[overflow:])
+		buffer.data = buffer.data[:len(buffer.data)-overflow]
+	}
+	buffer.data = append(buffer.data, chunk...)
+}
+
+func (buffer *_TailBuffer) text() string {
+	return string(buffer.data)
 }
 
 type _Output struct {
 	lock   sync.Mutex
-	stdout strings.Builder
-	stderr strings.Builder
+	stdout _TailBuffer
+	stderr _TailBuffer
 	grew   chan struct{}
+}
+
+func newOutput() *_Output {
+	return &_Output{
+		stdout: _TailBuffer{limit: maxOutputBytes},
+		stderr: _TailBuffer{limit: maxOutputBytes},
+		grew:   make(chan struct{}, 1),
+	}
+}
+
+func (output *_Output) readStreams() (string, string) {
+	output.lock.Lock()
+	defer output.lock.Unlock()
+	return output.stdout.text(), output.stderr.text()
 }
 
 func (output *_Output) read() string {
 	output.lock.Lock()
 	defer output.lock.Unlock()
-	return output.stdout.String() + output.stderr.String()
+	return output.stdout.text() + output.stderr.text()
 }
 
 type _Stream struct {
 	output  *_Output
-	written *strings.Builder
+	written *_TailBuffer
 }
 
 func (stream _Stream) Write(chunk []byte) (int, error) {
 	stream.output.lock.Lock()
-	stream.written.Write(chunk)
+	stream.written.write(chunk)
 	stream.output.lock.Unlock()
 	select {
 	case stream.output.grew <- struct{}{}:
