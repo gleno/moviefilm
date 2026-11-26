@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -307,14 +308,18 @@ func TestServedCommandWithDetachedDescendantHoldingStdoutDoesNotHangEnd(test *te
 	if err != nil {
 		test.Fatal(err)
 	}
-	test.Cleanup(func() {
-		_ = syscall.Kill(childPid, syscall.SIGKILL)
-	})
 
 	select {
 	case <-started.ctx.Done():
 	case <-time.After(4 * time.Second):
 		test.Fatalf("served command with descendant holding stdout did not finish within WaitDelay")
+	}
+
+	started.stop()
+
+	if killErr := syscall.Kill(childPid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+		test.Fatalf("detached descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
 	}
 }
 
@@ -416,5 +421,87 @@ func TestStartReturnsCauseWhenServedCommandDiesDuringSubsequentStep(test *testin
 	}
 	if started.took > 3*time.Second {
 		test.Fatalf("Start took %s, expected fast cancellation when served command died", started.took)
+	}
+}
+
+func TestStoppingTerminatesServedDescendantThatIgnoresSigterm(test *testing.T) {
+	started := start(test, `
+  - cmd: "(trap '' TERM; echo trapped > trapped; sleep 30) & echo $! > child; until [ -f trapped ]; do sleep 0.01; done; echo up; wait"
+    serve: true
+    ready: "up"
+`)
+	if started.err != nil {
+		test.Fatal(started.err)
+	}
+	childPid, err := strconv.Atoi(strings.TrimSpace(started.read(test, "child")))
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	started.stop()
+
+	if killErr := syscall.Kill(childPid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+		test.Fatalf("trapped descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
+	}
+}
+
+func TestNonServedCommandTerminatesDescendantThatIgnoresSigtermOnCancel(test *testing.T) {
+	directory := test.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "slide.tsx"), []byte("export function Slide() { return null }\n"), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	path := filepath.Join(directory, "script.jaml")
+	setupYaml := "setup:\n  - cmd: \"(trap '' TERM; echo trapped > trapped; sleep 30) & echo $! > child; until [ -f trapped ]; do sleep 0.01; done; echo started > started; wait\"\n"
+	if err := os.WriteFile(path, []byte(setupYaml+scriptTail), 0o644); err != nil {
+		test.Fatal(err)
+	}
+	loaded, err := script.Load(test.Context(), path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(test.Context())
+	defer cancel(nil)
+
+	done := make(chan error, 1)
+	go func() {
+		_, stop, startErr := Start(ioc.WithProvided(ctx, loaded))
+		defer stop()
+		done <- startErr
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Stat(filepath.Join(directory, "started")); statErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(filepath.Join(directory, "started")); statErr != nil {
+		test.Fatalf("command never started")
+	}
+	childText, err := os.ReadFile(filepath.Join(directory, "child"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	childPid, err := strconv.Atoi(strings.TrimSpace(string(childText)))
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	cancel(os.ErrClosed)
+	select {
+	case startErr := <-done:
+		if startErr != os.ErrClosed {
+			test.Fatalf("Start error = %v, want %v", startErr, os.ErrClosed)
+		}
+	case <-time.After(endingGrace + 5*time.Second):
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+		test.Fatalf("Start did not return after context cancellation")
+	}
+
+	if killErr := syscall.Kill(childPid, 0); !errors.Is(killErr, syscall.ESRCH) {
+		_ = syscall.Kill(childPid, syscall.SIGKILL)
+		test.Fatalf("trapped descendant %d kill(0) = %v, want ESRCH", childPid, killErr)
 	}
 }

@@ -573,3 +573,119 @@ func TestFilmAndShotValidateFlagsAndMutuallyExclusiveShotModes(test *testing.T) 
 		test.Errorf("expected zero requests to studio on invalid flags, got %d", hits.Load())
 	}
 }
+
+func TestExplicitStudioRejectsCustomBudgetFlags(test *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		if request.URL.Path == "/health" {
+			response.Header().Set("Content-Type", "application/json")
+			io.WriteString(response, `{"ok":true,"status":"paused","voices":"cached"}`)
+			return
+		}
+		http.Error(response, "unexpected request", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	scriptPath := filepath.Join(test.TempDir(), "script.jaml")
+	cases := [][]string{
+		{"film", "--draft", "--max-characters", "100", "--studio", server.URL, scriptPath},
+		{"film", "--draft", "--max-sound", "5s", "--studio", server.URL, scriptPath},
+		{"shot", "--max-characters", "100", "--studio", server.URL, scriptPath},
+		{"shot", "--max-sound", "5s", "--studio", server.URL, scriptPath},
+	}
+	for _, arguments := range cases {
+		err := run(arguments)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "budget") || !strings.Contains(err.Error(), "--studio") {
+			test.Errorf("run(%v) = %v, want custom budget --studio error", arguments, err)
+		}
+	}
+	if hits.Load() != 0 {
+		test.Errorf("expected zero requests to studio when custom budget flags are rejected, got %d", hits.Load())
+	}
+}
+
+func TestExplicitStudioFailsClosedOnUnhealthyOrMissingVoicesHealthAndAcceptsMatchingVoices(test *testing.T) {
+	scriptPath := filepath.Join(test.TempDir(), "script.jaml")
+
+	errorHealthHits := atomic.Int32{}
+	errorHealthServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/health" {
+			http.Error(response, "broken", http.StatusInternalServerError)
+			return
+		}
+		errorHealthHits.Add(1)
+		http.Error(response, "should not be called", http.StatusInternalServerError)
+	}))
+	defer errorHealthServer.Close()
+
+	if err := run([]string{"film", "--draft", "--studio", errorHealthServer.URL, scriptPath}); err == nil || !strings.Contains(err.Error(), "500") {
+		test.Errorf("500 /health error = %v, want HTTP 500 error", err)
+	}
+	if errorHealthHits.Load() != 0 {
+		test.Errorf("expected zero /film calls on 500 /health, got %d", errorHealthHits.Load())
+	}
+
+	missingVoicesHits := atomic.Int32{}
+	missingVoicesServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/health" {
+			response.Header().Set("Content-Type", "application/json")
+			io.WriteString(response, `{"ok":true,"status":"paused"}`)
+			return
+		}
+		missingVoicesHits.Add(1)
+		http.Error(response, "should not be called", http.StatusInternalServerError)
+	}))
+	defer missingVoicesServer.Close()
+
+	if err := run([]string{"film", "--draft", "--studio", missingVoicesServer.URL, scriptPath}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "voices") {
+		test.Errorf("missing voices /health error = %v, want missing voices error", err)
+	}
+	if missingVoicesHits.Load() != 0 {
+		test.Errorf("expected zero /film calls on missing voices /health, got %d", missingVoicesHits.Load())
+	}
+
+	mismatchHits := atomic.Int32{}
+	mismatchServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/health" {
+			response.Header().Set("Content-Type", "application/json")
+			io.WriteString(response, `{"ok":true,"status":"paused","voices":"live"}`)
+			return
+		}
+		mismatchHits.Add(1)
+		http.Error(response, "should not be called", http.StatusInternalServerError)
+	}))
+	defer mismatchServer.Close()
+
+	if err := run([]string{"film", "--draft", "--studio", mismatchServer.URL, scriptPath}); err == nil || !strings.Contains(err.Error(), "live") || !strings.Contains(err.Error(), "cached") {
+		test.Errorf("mismatched voices /health error = %v, want voice mismatch error", err)
+	}
+	if mismatchHits.Load() != 0 {
+		test.Errorf("expected zero /film calls on mismatched voices /health, got %d", mismatchHits.Load())
+	}
+
+	matchingHits := atomic.Int32{}
+	matchingServer := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/health" {
+			response.Header().Set("Content-Type", "application/json")
+			io.WriteString(response, `{"ok":true,"status":"paused","voices":"cached"}`)
+			return
+		}
+		matchingHits.Add(1)
+		encoded, _ := json.Marshal(studio.Filmed{Path: "/tmp/out.mp4"})
+		response.Header().Set("Content-Type", "application/json")
+		response.Write(encoded)
+	}))
+	defer matchingServer.Close()
+
+	resolved, err := resolveStudioUrl(test.Context(), scriptPath, matchingServer.URL+"/", false, "cached", false)
+	if err != nil || resolved != matchingServer.URL {
+		test.Fatalf("resolveStudioUrl matching = %q, %v; want %q, nil", resolved, err, matchingServer.URL)
+	}
+	if err := run([]string{"film", "--draft", "--studio", matchingServer.URL, scriptPath}); err != nil {
+		test.Fatalf("matching voices /film failed: %v", err)
+	}
+	if matchingHits.Load() != 1 {
+		test.Errorf("expected 1 /film call on matching voices studio, got %d", matchingHits.Load())
+	}
+}

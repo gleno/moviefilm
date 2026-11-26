@@ -37,14 +37,17 @@ type _SceneLayer struct {
 	visible    bool
 	arguments  map[string]any
 	hasOverlay bool
+	in         string
+	place      *Place
 }
 
 type _SceneCheck struct {
-	hasBrowser bool
-	layers     map[string]_SceneLayer
-	hiddenArgs map[string]map[string]any
-	revealed   map[string]bool
-	seenMarks  map[string]string
+	hasBrowser      bool
+	layers          map[string]_SceneLayer
+	layerCandidates map[string][]_SceneLayer
+	hiddenArgs      map[string]map[string]any
+	revealed        map[string]bool
+	seenMarks       map[string]string
 }
 
 func (script *Script) validate(ctx context.Context, sandbox *jaml.Sandbox, written *yaml.Node) error {
@@ -320,6 +323,10 @@ func (check _Check) identifier(place _Place, name string, seenMarks map[string]s
 		place.report("%q is a reserved name", name)
 		return
 	}
+	if _, _, hasOffset := splitAnchorOffset(name); hasOffset {
+		place.report("%q cannot end with a duration offset such as -2s or -500ms", name)
+		return
+	}
 	if previous, exists := seenMarks[name]; exists {
 		place.report("duplicate identifier %q (already used at %s)", name, previous)
 		return
@@ -338,6 +345,8 @@ func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, over
 
 	layersNode := findMappingValue(sceneNode, "layers")
 	sceneLayers := map[string]_SceneLayer{}
+	resolvedLayers := make([]_SceneLayer, len(scene.Layers))
+	hasResolved := make([]bool, len(scene.Layers))
 	seenInScene := map[string]bool{}
 	browserCount := 0
 
@@ -350,6 +359,8 @@ func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, over
 		if resolved.isBrowser {
 			browserCount++
 		}
+		resolvedLayers[index] = resolved
+		hasResolved[index] = true
 		sceneLayers[resolved.name] = resolved
 	}
 	if browserCount > 1 {
@@ -367,10 +378,16 @@ func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, over
 
 	for index, layer := range scene.Layers {
 		layerPlace := place.key("layers").index(index)
-		if layer.In != nil && *layer.In != "" {
-			targetLayer, _, ok := SplitTarget(*layer.In)
+		effectiveIn := ""
+		if layer.In != nil {
+			effectiveIn = *layer.In
+		} else if hasResolved[index] && resolvedLayers[index].isBrowser {
+			effectiveIn = resolvedLayers[index].in
+		}
+		if effectiveIn != "" {
+			targetLayer, _, ok := SplitTarget(effectiveIn)
 			if !ok {
-				layerPlace.key("in").report("%q is not \"<layer> <selector>\"", *layer.In)
+				layerPlace.key("in").report("%q is not \"<layer> <selector>\"", effectiveIn)
 			} else if target, exists := sceneLayers[targetLayer]; !exists || target.isBrowser {
 				layerPlace.key("in").report("no template layer named %q in this scene", targetLayer)
 			} else if !target.visible {
@@ -379,6 +396,12 @@ func (check _Check) scene(place _Place, scene *Scene, sceneNode *yaml.Node, over
 		}
 		if layer.Place != nil {
 			check.place(layerPlace.key("place"), *layer.Place, allLayers)
+		} else if hasResolved[index] && resolvedLayers[index].place != nil && resolvedLayers[index].place.Popover != nil {
+			if targetLayer, _, ok := SplitTarget(resolvedLayers[index].place.Popover.Of); ok {
+				if _, exists := allLayers[targetLayer]; !exists {
+					layerPlace.key("place").key("popover").key("of").report("no layer named %q in this scene", targetLayer)
+				}
+			}
 		}
 	}
 
@@ -424,6 +447,9 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, layerNode *yaml.
 			if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil {
 				place.report("a kept browser layer does not carry args, state, show or place")
 			}
+			if layer.In != nil {
+				resolved.in = *layer.In
+			}
 			if layer.Ready != nil {
 				check.ready(place.key("ready"), layer.Ready, findMappingValue(layerNode, "ready"))
 			}
@@ -434,6 +460,9 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, layerNode *yaml.
 		}
 		if layer.Show != nil {
 			resolved.visible = *layer.Show
+		}
+		if layer.Place != nil {
+			resolved.place = layer.Place
 		}
 		if template, ok := check.script.Templates[prior.template]; ok {
 			check.givenArguments(place.key("args"), template, layer.Arguments)
@@ -477,7 +506,11 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, layerNode *yaml.
 		if len(layer.Arguments) > 0 || layer.State != "" || layer.Show != nil || layer.Place != nil || layer.Ready != nil {
 			place.report("a new browser layer puts ready inside browser and carries no args, state, show or place")
 		}
-		return _SceneLayer{name: layer.Name, isBrowser: true, visible: true}, layer.Name != ""
+		effectiveIn := ""
+		if layer.In != nil {
+			effectiveIn = *layer.In
+		}
+		return _SceneLayer{name: layer.Name, isBrowser: true, visible: true, in: effectiveIn}, layer.Name != ""
 	}
 	if layer.In != nil || layer.Ready != nil {
 		place.report("a template layer does not carry in or ready")
@@ -499,6 +532,7 @@ func (check _Check) layerDeclaration(place _Place, layer Layer, layerNode *yaml.
 		isPointer: layer.Name == BuiltinPointer,
 		visible:   layer.Visible(),
 		arguments: maps.Clone(layer.Arguments),
+		place:     layer.Place,
 	}, layer.Name != ""
 }
 
@@ -708,6 +742,10 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode 
 }
 
 func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
+	if scene.layerCandidates != nil {
+		check.liveLayerUpdate(place, scene, step)
+		return
+	}
 	update := *step.Layer
 	place.requireText("name", update.Name)
 	if update.Name == "" {
@@ -763,6 +801,64 @@ func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
 		}
 	}
 	scene.layers[update.Name] = target
+	step.act = UpdateLayerAct{Update: update}
+}
+
+func (check _Check) liveLayerUpdate(place _Place, scene *_SceneCheck, step *Step) {
+	update := *step.Layer
+	place.requireText("name", update.Name)
+	if update.Name == "" {
+		return
+	}
+	candidates := scene.layerCandidates[update.Name]
+	if len(candidates) == 0 {
+		place.key("name").report("no layer named %q", update.Name)
+		return
+	}
+	var templateCandidates []_SceneLayer
+	for _, candidate := range candidates {
+		if !candidate.isBrowser {
+			templateCandidates = append(templateCandidates, candidate)
+		}
+	}
+	if len(templateCandidates) == 0 {
+		place.key("name").report("layer step cannot update browser layer %q", update.Name)
+		return
+	}
+	if update.At != "" {
+		atLayer, _, ok := SplitTarget(update.At)
+		if !ok {
+			place.key("at").report("%q is not \"<layer> <selector>\"", update.At)
+		} else if len(scene.layerCandidates[atLayer]) == 0 {
+			place.key("at").report("no layer named %q in this scene", atLayer)
+		}
+	}
+	var allProblems []string
+	accepted := false
+	for _, candidate := range templateCandidates {
+		var candidateProblems []string
+		candidatePlace := _Place{path: place.path, problems: &candidateProblems}
+		if candidate.template != "" {
+			if template, ok := check.script.Templates[candidate.template]; ok {
+				check.givenArguments(candidatePlace.key("args"), template, update.Arguments)
+				if update.State != "" && !slices.Contains(template.States, update.State) {
+					candidatePlace.key("state").report("the template declares no state %q", update.State)
+				}
+			}
+		}
+		if len(candidateProblems) == 0 {
+			accepted = true
+			break
+		}
+		for _, problem := range candidateProblems {
+			if !slices.Contains(allProblems, problem) {
+				allProblems = append(allProblems, problem)
+			}
+		}
+	}
+	if !accepted {
+		*place.problems = append(*place.problems, allProblems...)
+	}
 	step.act = UpdateLayerAct{Update: update}
 }
 

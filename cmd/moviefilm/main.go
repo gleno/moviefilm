@@ -743,9 +743,15 @@ func resolveStudioUrl(ctx context.Context, scriptPath string, explicit string, s
 		return "", nil
 	}
 	if explicit != "" {
+		if hasCustomBudget {
+			return "", fault.Errorf("custom spending budgets (--max-characters / --max-sound) cannot be applied to an already-running --studio server (omit --studio, pass --standalone, or set budgets when starting studio)")
+		}
 		studioUrl := strings.TrimRight(explicit, "/")
-		studioVoices, found := probeStudioVoices(ctx, studioUrl)
-		if found && studioVoices != requestedVoices {
+		studioVoices, err := probeStudioVoices(ctx, studioUrl)
+		if err != nil {
+			return "", fault.Wrapf(err, "studio %s health check failed", studioUrl)
+		}
+		if studioVoices != requestedVoices {
 			return "", fault.Errorf("studio %s uses --voices=%s, requested --voices=%s (pass --standalone or restart studio)", studioUrl, studioVoices, requestedVoices)
 		}
 		return studioUrl, nil
@@ -766,30 +772,36 @@ func resolveStudioUrl(ctx context.Context, scriptPath string, explicit string, s
 	return studioUrl, nil
 }
 
-func probeStudioVoices(ctx context.Context, studioUrl string) (string, bool) {
+func probeStudioVoices(ctx context.Context, studioUrl string) (string, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, studioUrl+"/health", nil)
 	if err != nil {
-		return "", false
+		return "", fault.Wrap(err, "building health request")
 	}
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		return "", false
+		return "", fault.Wrap(err, "reaching /health")
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 	io.Copy(io.Discard, response.Body)
-	if err != nil || response.StatusCode != http.StatusOK {
-		return "", false
+	if err != nil {
+		return "", fault.Wrap(err, "reading /health response")
+	}
+	if response.StatusCode != http.StatusOK {
+		return "", fault.Errorf("/health returned HTTP %d", response.StatusCode)
 	}
 	var health struct {
 		Voices string `json:"voices"`
 	}
-	if err := json.Unmarshal(body, &health); err != nil || health.Voices == "" {
-		return "", false
+	if err := json.Unmarshal(body, &health); err != nil {
+		return "", fault.Wrap(err, "parsing /health JSON")
 	}
-	return health.Voices, true
+	if health.Voices == "" {
+		return "", fault.Errorf("/health response missing voices mode")
+	}
+	return health.Voices, nil
 }
 
 func pointUsesHere(point script.Point) bool {

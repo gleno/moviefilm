@@ -352,3 +352,73 @@ func TestLayerInHiddenTargetAndOverlayOrCaptionCollisionsAreRejected(test *testi
 		test.Fatalf("reserved caption overlay error = %v, want reserved error", err)
 	}
 }
+
+func TestKeptLayersValidateInheritedInAndPopoverTargets(test *testing.T) {
+	omittedFrame := strings.Replace(minimalScript,
+		"        - keep: frame\n        - keep: app",
+		"        - keep: app",
+		1,
+	)
+	if _, err := loadScript(test, omittedFrame); err == nil || !strings.Contains(err.Error(), `no template layer named "frame"`) {
+		test.Fatalf("kept app inheriting omitted frame error = %v, want missing frame error", err)
+	}
+
+	hiddenFrameInheritedIn := strings.Replace(minimalScript,
+		"- wait: 2s\n        - anchor: callout-in",
+		"- layer: {name: frame, show: false}\n        - wait: 2s\n        - anchor: callout-in",
+		1,
+	)
+	if _, err := loadScript(test, hiddenFrameInheritedIn); err == nil || !strings.Contains(err.Error(), "visible") {
+		test.Fatalf("kept app inheriting hidden frame error = %v, want visible error", err)
+	}
+
+	detachedApp := strings.Replace(minimalScript,
+		"        - keep: frame\n        - keep: app",
+		"        - keep: app\n          in: \"\"",
+		1,
+	)
+	mustLoadScript(test, detachedApp)
+
+	omittedPopoverTarget := strings.Replace(minimalScript,
+		"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+		"        - keep: frame\n        - keep: callout\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+		1,
+	)
+	if _, err := loadScript(test, omittedPopoverTarget); err == nil || !strings.Contains(err.Error(), `no layer named "app"`) {
+		test.Fatalf("kept callout inheriting missing popover target error = %v, want missing app error", err)
+	}
+
+	keptPopoverTarget := strings.Replace(minimalScript,
+		"        - keep: app\n          ready: \"[data-testid=done]\"",
+		"        - keep: app\n          ready: \"[data-testid=done]\"\n        - keep: callout",
+		1,
+	)
+	mustLoadScript(test, keptPopoverTarget)
+
+	overriddenPlace := strings.Replace(minimalScript,
+		"        - keep: frame\n        - keep: app\n          ready: \"[data-testid=done]\"\n      audio:\n        bed: false\n      steps:\n        - scroll: \"[data-testid=done]\"",
+		"        - keep: frame\n        - keep: callout\n          place: {size: {width: 420, height: 160}, of: top left}\n      audio:\n        bed: false\n      steps:\n        - wait: 200ms",
+		1,
+	)
+	mustLoadScript(test, overriddenPlace)
+}
+
+func TestSceneIdsAndAnchorsRejectDurationOffsetSuffixes(test *testing.T) {
+	for _, rejected := range []string{"pause-2s", "cut-500ms"} {
+		sceneEdited := strings.Replace(minimalScript, "- id: intro", "- id: "+rejected, 1)
+		if _, err := loadScript(test, sceneEdited); err == nil || !strings.Contains(err.Error(), "duration offset") {
+			test.Fatalf("scene id %q error = %v, want duration offset error", rejected, err)
+		}
+		anchorEdited := strings.Replace(minimalScript, "- anchor: after-type", "- anchor: "+rejected, 1)
+		if _, err := loadScript(test, anchorEdited); err == nil || !strings.Contains(err.Error(), "duration offset") {
+			test.Fatalf("anchor %q error = %v, want duration offset error", rejected, err)
+		}
+	}
+
+	for _, allowed := range []string{"callout-end", "scene-1"} {
+		sceneEdited := strings.Replace(minimalScript, "- id: intro", "- id: "+allowed, 1)
+		mustLoadScript(test, sceneEdited)
+		anchorEdited := strings.Replace(minimalScript, "- anchor: after-type", "- anchor: "+allowed, 1)
+		mustLoadScript(test, anchorEdited)
+	}
+}

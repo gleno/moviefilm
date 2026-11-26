@@ -71,28 +71,38 @@ func (script Script) ReadStep(ctx context.Context, written string) (Step, error)
 	place := _Place{path: "step", problems: &problems}
 	reportUnknownKeys(place, _Written{node: node, shape: reflect.TypeFor[Step]()})
 	check := _Check{ctx: ctx, script: &script, sandbox: sandbox}
-	knownLayers := map[string]_SceneLayer{
-		BuiltinPointer: {name: BuiltinPointer, template: check.overlayTemplate(BuiltinPointer), isPointer: true, visible: true},
+	layerCandidates := map[string][]_SceneLayer{}
+	addCandidate := func(candidate _SceneLayer) {
+		for _, existing := range layerCandidates[candidate.name] {
+			if existing.isBrowser == candidate.isBrowser && existing.template == candidate.template {
+				return
+			}
+		}
+		layerCandidates[candidate.name] = append(layerCandidates[candidate.name], candidate)
+	}
+	if check.overlayTemplate(BuiltinPointer) == "" {
+		addCandidate(_SceneLayer{name: BuiltinPointer, isPointer: true, visible: true})
 	}
 	for _, overlay := range script.Moviefilm.Overlays {
-		knownLayers[overlay.Name] = _SceneLayer{name: overlay.Name, template: overlay.Template, isPointer: overlay.Name == BuiltinPointer, visible: true}
+		addCandidate(_SceneLayer{name: overlay.Name, template: overlay.Template, isPointer: overlay.Name == BuiltinPointer, visible: true})
 	}
 	for _, scene := range script.Moviefilm.Scenes {
 		for _, layer := range scene.Layers {
 			name := layer.LayerName()
 			if layer.Browser != nil {
-				knownLayers[name] = _SceneLayer{name: name, isBrowser: true, visible: true}
+				addCandidate(_SceneLayer{name: name, isBrowser: true, visible: true})
 			} else if layer.Template != "" {
-				knownLayers[name] = _SceneLayer{name: name, template: layer.Template, isPointer: name == BuiltinPointer, visible: true}
+				addCandidate(_SceneLayer{name: name, template: layer.Template, isPointer: name == BuiltinPointer, visible: true})
 			}
 		}
 	}
 	sceneState := &_SceneCheck{
-		hasBrowser: true,
-		layers:     knownLayers,
-		hiddenArgs: map[string]map[string]any{},
-		revealed:   map[string]bool{},
-		seenMarks:  map[string]string{},
+		hasBrowser:      true,
+		layers:          map[string]_SceneLayer{},
+		layerCandidates: layerCandidates,
+		hiddenArgs:      map[string]map[string]any{},
+		revealed:        map[string]bool{},
+		seenMarks:       map[string]string{},
 	}
 	check.step(place, sceneState, &step, node, false)
 	if step.Anchor != nil || step.Say != nil || step.Play != nil || step.Parallel != nil {

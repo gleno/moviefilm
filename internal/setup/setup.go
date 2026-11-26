@@ -93,9 +93,11 @@ func runCommand(ctx context.Context, process *exec.Cmd, place string) error {
 		return fault.Wrap(err, place)
 	}
 	var waitErr error
+	var groupAliveAtExit bool
 	ended := make(chan struct{})
 	go func() {
 		waitErr = process.Wait()
+		groupAliveAtExit = processGroupAlive(process.Process.Pid)
 		close(ended)
 	}()
 	select {
@@ -105,7 +107,7 @@ func runCommand(ctx context.Context, process *exec.Cmd, place string) error {
 		}
 		return nil
 	case <-ctx.Done():
-		terminateProcessGroup(process.Process.Pid, ended, endingGrace)
+		terminateProcessGroupWithSurvivors(process.Process.Pid, ended, endingGrace, &groupAliveAtExit)
 		return context.Cause(ctx)
 	}
 }

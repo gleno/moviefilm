@@ -399,3 +399,47 @@ func TestReadyTextAndIsReadyRejectEmptyTextAndSupportBrowserUrlPredicates(test *
 		test.Fatalf("ReadyText should return error for non-function throwing expression")
 	}
 }
+
+func TestReadStepAcceptsAllDeclarationsWhenLayerNamesAreReusedAcrossScenesAndOverlays(test *testing.T) {
+	reusedScript := strings.Replace(minimalScript,
+		"        - name: main\n          template: slide",
+		"        - name: pointer\n          template: callout\n          args: {text: ScenePointer}\n        - name: main\n          template: slide",
+		1,
+	)
+	reusedScript = strings.Replace(reusedScript,
+		"        - name: frame",
+		"        - name: main\n          template: callout\n          args: {text: SceneOneMain}\n        - name: frame",
+		1,
+	)
+	loaded := mustLoadScript(test, reusedScript)
+
+	for _, valid := range []string{
+		`{layer: {name: main, state: detail, args: {title: "Updated", subtitle: "Sub"}}}`,
+		`{layer: {name: main, args: {text: "Callout text"}}}`,
+		`{layer: {name: pointer, show: true, args: {size: 48}}}`,
+		`{layer: {name: pointer, show: true, args: {text: "Point here"}}}`,
+	} {
+		step, err := loaded.ReadStep(test.Context(), valid)
+		if err != nil {
+			test.Errorf("ReadStep(%s) failed: %v", valid, err)
+		} else if step.Act() == nil {
+			test.Errorf("ReadStep(%s) returned nil Act", valid)
+		}
+	}
+
+	for _, invalid := range []string{
+		`{layer: {name: main, args: {unknown: "x"}}}`,
+		`{layer: {name: main, state: nonexistent}}`,
+		`{layer: {name: main, args: {title: 123}}}`,
+		`{layer: {name: main, args: {text: 123}}}`,
+		`{layer: {name: pointer, args: {unknown: "x"}}}`,
+		`{layer: {name: pointer, state: detail}}`,
+		`{layer: {name: pointer, args: {size: "wide"}}}`,
+		`{layer: {name: pointer, args: {text: 42}}}`,
+		`{layer: {name: app, show: true}}`,
+	} {
+		if _, err := loaded.ReadStep(test.Context(), invalid); err == nil {
+			test.Errorf("ReadStep(%s) succeeded, want validation error", invalid)
+		}
+	}
+}

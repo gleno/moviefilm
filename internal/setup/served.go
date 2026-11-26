@@ -2,6 +2,7 @@ package setup
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -16,14 +17,17 @@ import (
 const (
 	endingGrace    = 5 * time.Second
 	waitDelay      = time.Second
+	groupPollStep  = 20 * time.Millisecond
+	sigkillWait    = 2 * time.Second
 	maxOutputBytes = 256 << 10
 )
 
 type _Served struct {
-	place   string
-	process *exec.Cmd
-	output  *_Output
-	ended   chan struct{}
+	place            string
+	process          *exec.Cmd
+	output           *_Output
+	ended            chan struct{}
+	groupAliveAtExit bool
 }
 
 func serve(process *exec.Cmd, place string) (*_Served, error) {
@@ -38,6 +42,7 @@ func serve(process *exec.Cmd, place string) (*_Served, error) {
 	}
 	go func() {
 		process.Wait()
+		served.groupAliveAtExit = processGroupAlive(process.Process.Pid)
 		close(served.ended)
 	}()
 	return served, nil
@@ -68,29 +73,77 @@ func (served *_Served) awaitReady(ctx context.Context, command script.Command) e
 }
 
 func (served *_Served) end() {
-	terminateProcessGroup(served.process.Process.Pid, served.ended, endingGrace)
+	terminateProcessGroupWithSurvivors(served.process.Process.Pid, served.ended, endingGrace, &served.groupAliveAtExit)
+}
+
+func processGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func waitForProcessGroupExit(pid int, deadline <-chan time.Time) bool {
+	if !processGroupAlive(pid) {
+		return true
+	}
+	ticker := time.NewTicker(groupPollStep)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !processGroupAlive(pid) {
+				return true
+			}
+		case <-deadline:
+			return !processGroupAlive(pid)
+		}
+	}
 }
 
 func terminateProcessGroup(pid int, ended <-chan struct{}, graceDuration time.Duration) {
+	terminateProcessGroupWithSurvivors(pid, ended, graceDuration, nil)
+}
+
+func terminateProcessGroupWithSurvivors(pid int, ended <-chan struct{}, graceDuration time.Duration, groupAliveAtExit *bool) {
+	alreadyEnded := false
 	select {
 	case <-ended:
-		return
+		if groupAliveAtExit == nil || !*groupAliveAtExit || !processGroupAlive(pid) {
+			return
+		}
+		alreadyEnded = true
 	default:
 	}
 	syscall.Kill(-pid, syscall.SIGTERM)
 	grace := time.NewTimer(graceDuration)
 	defer grace.Stop()
-	select {
-	case <-ended:
-	case <-grace.C:
+	graceExpired := false
+	if !alreadyEnded {
 		select {
 		case <-ended:
-			return
+		case <-grace.C:
+			graceExpired = true
+		}
+	}
+	if !graceExpired && waitForProcessGroupExit(pid, grace.C) {
+		return
+	}
+	if graceExpired {
+		select {
+		case <-ended:
+			if !processGroupAlive(pid) {
+				return
+			}
 		default:
 		}
-		syscall.Kill(-pid, syscall.SIGKILL)
-		<-ended
 	}
+	syscall.Kill(-pid, syscall.SIGKILL)
+	<-ended
+	killWait := time.NewTimer(sigkillWait)
+	defer killWait.Stop()
+	waitForProcessGroupExit(pid, killWait.C)
 }
 
 type _TailBuffer struct {
