@@ -773,3 +773,253 @@ func TestIsCanonicalFilmedSceneRejectsSlicedLiveAndOverriddenTakes(test *testing
 		test.Fatal("expected density-overridden scene not to be canonical")
 	}
 }
+
+func TestSessionPlayRefusesInitialLoadFailureSetupCrashBrokenReloadAndCancelledShow(test *testing.T) {
+	initialSituation := newSituation()
+	initialSession := &_Session{
+		opening:      Opening{ScriptPath: filepath.Join(test.TempDir(), "missing.jaml")},
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    initialSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	initialSession.reload()
+	if state := initialSituation.state(); state.Status != brokenStatus || state.Problem == "" {
+		test.Fatalf("expected broken state after missing script reload, got %+v", state)
+	}
+	if err := initialSession.play(); err == nil {
+		test.Fatal("expected play after initial load failure to return an error")
+	}
+	if state := initialSituation.state(); state.Status != brokenStatus || state.Problem == "" {
+		test.Fatalf("play after initial load failure clobbered broken state: %+v", state)
+	}
+	if !initialSession.clock.paused() {
+		test.Fatal("play after initial load failure resumed the clock")
+	}
+
+	root, cancelRoot := context.WithCancel(test.Context())
+	defer cancelRoot()
+	showRoot, cancelShows := context.WithCancelCause(root)
+	crashedShow := &_Show{
+		ctx:           showRoot,
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	crashSituation := newSituation()
+	crashSession := &_Session{
+		root:         root,
+		showRoot:     showRoot,
+		cancelShows:  cancelShows,
+		clock:        newPausedClock(),
+		situation:    crashSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	cancelShows(errors.New("served app crashed"))
+	crashSituation.enter(_Broken{_Place: _Place{show: crashedShow}, problem: "served app crashed"})
+	if err := crashSession.play(); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected play after setup crash to return setup crash error, got %v", err)
+	}
+	if state := crashSituation.state(); state.Status != brokenStatus || state.Problem != "served app crashed" {
+		test.Fatalf("play after setup crash clobbered broken state: %+v", state)
+	}
+	if !crashSession.clock.paused() {
+		test.Fatal("play after setup crash resumed the clock")
+	}
+
+	raceSituation := newSituation()
+	raceSituation.enter(_Showing{_Place: _Place{show: crashedShow}})
+	raceSession := &_Session{
+		root:         root,
+		showRoot:     showRoot,
+		cancelShows:  cancelShows,
+		clock:        newPausedClock(),
+		situation:    raceSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := raceSession.play(); err == nil || !strings.Contains(err.Error(), "served app crashed") {
+		test.Fatalf("expected play with cancelled show context to return cause, got %v", err)
+	}
+	if state := raceSituation.state(); state.Status != showingStatus {
+		test.Fatalf("play with cancelled show context changed phase to %+v", state)
+	}
+
+	validShow := &_Show{
+		ctx:           test.Context(),
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	brokenReloadSituation := newSituation()
+	brokenReloadSituation.enter(_Broken{_Place: _Place{show: validShow}, problem: "syntax error on line 3"})
+	brokenReloadSession := &_Session{
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    brokenReloadSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := brokenReloadSession.play(); err == nil || !strings.Contains(err.Error(), "syntax error on line 3") {
+		test.Fatalf("expected play after broken reload to return reload problem, got %v", err)
+	}
+	if state := brokenReloadSituation.state(); state.Status != brokenStatus || state.Problem != "syntax error on line 3" {
+		test.Fatalf("play after broken reload clobbered broken state: %+v", state)
+	}
+	if !brokenReloadSession.clock.paused() {
+		test.Fatal("play after broken reload resumed the clock")
+	}
+
+	unloadedSituation := newSituation()
+	unloadedSession := &_Session{
+		root:         test.Context(),
+		clock:        newPausedClock(),
+		situation:    unloadedSituation,
+		filmedScenes: map[int]film.FilmedScene{},
+	}
+	if err := unloadedSession.play(); err == nil {
+		test.Fatal("expected play before script is loaded to return an error")
+	}
+}
+
+func TestRunFollowStretchStartedAddsStartPointOffsetToSkippedAudioAndBedEnd(test *testing.T) {
+	voiceZero := sound.Clip{Audio: []byte("voice-zero"), Format: "wav"}
+	voiceOne := sound.Clip{Audio: []byte("voice-one"), Format: "wav"}
+	voiceSceneTwo := sound.Clip{Audio: []byte("voice-scene-two"), Format: "wav"}
+	earlyClick := sound.Clip{Audio: []byte("early-click"), Format: "wav"}
+	lateClick := sound.Clip{Audio: []byte("late-click"), Format: "wav"}
+	nextClick := sound.Clip{Audio: []byte("next-click"), Format: "wav"}
+	bedTrack := &film.Track{
+		Name: "music",
+		Fade: script.Fade{Out: script.Duration(500 * time.Millisecond)},
+	}
+	show := &_Show{
+		plannedScenes: []film.PlannedScene{
+			{
+				SceneIndex: 0,
+				ScenePlay: film.ScenePlay{
+					Stretches: []film.Stretch{
+						{
+							Length: 4 * time.Second,
+							Steps: []film.StepPlay{
+								{At: 0},
+								{At: time.Second},
+							},
+						},
+						{
+							Length: 2 * time.Second,
+							Steps: []film.StepPlay{
+								{At: 0},
+							},
+						},
+					},
+				},
+				Heard: []film.Heard{
+					{
+						Voice: film.Cue{Clip: voiceZero, Volume: 1},
+						Sounds: []film.PlacedCue{
+							{At: 1200 * time.Millisecond, Cue: film.Cue{Clip: earlyClick, Volume: 0.7}},
+							{At: 2 * time.Second, Cue: film.Cue{Clip: lateClick, Volume: 0.9}},
+						},
+					},
+					{
+						Voice: film.Cue{Clip: voiceOne, Volume: 1},
+						Sounds: []film.PlacedCue{
+							{At: 500 * time.Millisecond, Cue: film.Cue{Clip: nextClick, Volume: 0.8}},
+						},
+					},
+				},
+				Tracks: []*film.Track{bedTrack},
+			},
+			{
+				SceneIndex: 1,
+				ScenePlay: film.ScenePlay{
+					Stretches: []film.Stretch{
+						{
+							Length: 2 * time.Second,
+							Steps:  []film.StepPlay{{At: 0}},
+						},
+					},
+				},
+				Heard: []film.Heard{
+					{
+						Voice: film.Cue{Clip: voiceSceneTwo, Volume: 1},
+					},
+				},
+			},
+		},
+		beats: [][]film.Position{{{Stretch: 0, Step: 0}, {Stretch: 0, Step: 1}}, {{Stretch: 0, Step: 0}}},
+	}
+
+	situation := newSituation()
+	events := situation.listen(test.Context())
+	<-events
+	<-events
+
+	clock := newPausedClock()
+	done := make(chan struct{})
+	defer close(done)
+	run := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      show,
+		startPoint: film.ResolvedPoint{
+			SceneIndex: 0,
+			Position:   film.Position{Stretch: 0, Step: 1},
+			Offset:     500 * time.Millisecond,
+		},
+		cancel: func() {},
+		done:   done,
+	}
+	situation.enter(run)
+	<-events
+
+	run.follow(0, film.Moment{
+		Kind:     film.StretchStarted,
+		Position: film.Position{Stretch: 0, Step: 1},
+		At:       clock.Now().Add(-1500 * time.Millisecond),
+	})
+
+	voiceEventSeen := <-events
+	bedEndEventSeen := <-events
+	<-events
+
+	if voiceEventSeen.Kind != voiceEvent || math.Abs(voiceEventSeen.Offset-1.5) > 1e-6 {
+		test.Fatalf("expected voice offset 1.5s including startPoint.Offset, got %+v", voiceEventSeen)
+	}
+	if len(voiceEventSeen.Sounds) != 1 || voiceEventSeen.Sounds[0].Clip != keyOf(lateClick) || math.Abs(voiceEventSeen.Sounds[0].Delay-0.5) > 1e-6 {
+		test.Fatalf("expected only lateClick at delay 0.5s after skipped 1.5s, got %+v", voiceEventSeen.Sounds)
+	}
+	if bedEndEventSeen.Kind != bedEndEvent || bedEndEventSeen.Track != "music" || math.Abs(bedEndEventSeen.Delay-4.0) > 1e-6 || math.Abs(bedEndEventSeen.Fade-0.5) > 1e-6 {
+		test.Fatalf("expected bedEnd delay 4.0s and fade 0.5s after skipped 1.5s, got %+v", bedEndEventSeen)
+	}
+
+	run.follow(0, film.Moment{
+		Kind:     film.StretchStarted,
+		Position: film.Position{Stretch: 1, Step: 0},
+		At:       clock.Now(),
+	})
+
+	nextStretchVoice := <-events
+	nextStretchBedEnd := <-events
+	<-events
+
+	if nextStretchVoice.Kind != voiceEvent || nextStretchVoice.Offset != 0 {
+		test.Fatalf("subsequent stretch should not add startPoint.Offset, got %+v", nextStretchVoice)
+	}
+	if len(nextStretchVoice.Sounds) != 1 || math.Abs(nextStretchVoice.Sounds[0].Delay-0.5) > 1e-6 {
+		test.Fatalf("subsequent stretch sound delay mismatch: %+v", nextStretchVoice.Sounds)
+	}
+	if nextStretchBedEnd.Kind != bedEndEvent || math.Abs(nextStretchBedEnd.Delay-1.5) > 1e-6 {
+		test.Fatalf("subsequent stretch bedEnd delay mismatch: %+v", nextStretchBedEnd)
+	}
+
+	run.follow(1, film.Moment{
+		Kind:     film.StretchStarted,
+		Position: film.Position{Stretch: 0, Step: 0},
+		At:       clock.Now(),
+	})
+
+	nextSceneVoice := <-events
+	<-events
+
+	if nextSceneVoice.Kind != voiceEvent || nextSceneVoice.Offset != 0 {
+		test.Fatalf("subsequent scene should not add startPoint.Offset, got %+v", nextSceneVoice)
+	}
+}

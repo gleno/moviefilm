@@ -90,6 +90,42 @@ func TestServeHttpRejectsOversizedBodies(test *testing.T) {
 			test.Errorf("POST %s with oversized body returned %d, expected %d", path, recorder.Code, http.StatusRequestEntityTooLarge)
 		}
 	}
+
+	oversizedForm := strings.Repeat("a", maxRequestBodyBytes+1024)
+	formCases := []struct {
+		target      string
+		contentType string
+		body        string
+	}{
+		{target: "/goto", contentType: "application/x-www-form-urlencoded", body: "at=" + oversizedForm},
+		{target: "/goto?at=intro", contentType: "application/x-www-form-urlencoded", body: "pad=" + oversizedForm},
+		{target: "/act", contentType: "application/x-www-form-urlencoded", body: "do=" + oversizedForm},
+		{target: "/act?do=%7Bclick%3A+%22%23go%22%7D", contentType: "application/x-www-form-urlencoded; charset=utf-8", body: "pad=" + oversizedForm},
+	}
+	for _, formCase := range formCases {
+		request := httptest.NewRequest(http.MethodPost, formCase.target, strings.NewReader(formCase.body))
+		request.Header.Set("Content-Type", formCase.contentType)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			test.Errorf("POST %s with oversized form body returned %d (%q), expected %d", formCase.target, recorder.Code, recorder.Body.String(), http.StatusRequestEntityTooLarge)
+		}
+	}
+}
+
+func TestServeHttpPlayRefusesBrokenStudio(test *testing.T) {
+	studio, handler := newServeTestStudio(test)
+	studio.situation.enter(_Broken{_Place: _Place{show: &_Show{}}, problem: "bad script"})
+
+	request := httptest.NewRequest(http.MethodPost, "/play", nil)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusUnprocessableEntity || !strings.Contains(recorder.Body.String(), "bad script") {
+		test.Fatalf("POST /play on broken studio returned %d %q", recorder.Code, recorder.Body.String())
+	}
+	if state := studio.State(); state.Status != brokenStatus || state.Problem != "bad script" {
+		test.Fatalf("POST /play on broken studio altered state to %+v", state)
+	}
 }
 
 func TestServeHttpValidatesInspectIn(test *testing.T) {
@@ -276,15 +312,25 @@ class FakeSource {
     this.stopped = [];
     this.listeners = {};
     this.connectedGain = null;
+    this.stopThrows = false;
     createdSources.push(this);
   }
   connect(gain) {
     this.connectedGain = gain;
     return gain;
   }
-  addEventListener(name, fn) { this.listeners[name] = fn; }
+  addEventListener(name, fn) {
+    if (!this.listeners[name]) this.listeners[name] = [];
+    this.listeners[name].push(fn);
+  }
+  emitEnded() {
+    for (const fn of this.listeners.ended ?? []) fn();
+  }
   start(when, offset) { this.started.push({ when, offset }); }
-  stop(when) { this.stopped.push(when ?? null); }
+  stop(when) {
+    this.stopped.push(when ?? null);
+    if (this.stopThrows) throw new Error("already stopped");
+  }
 }
 global.AudioContext = class {
   constructor() { this.destination = { kind: "dest" }; }
@@ -363,6 +409,79 @@ function emit(payload) {
     ["set", 0, 12],
     ["ramp", 0.6, 12.5],
   ]);
+
+  fakeTime = 20;
+  fetchBehavior.set("/clip/reanchor.wav", async () => ({ ok: true, status: 200, arrayBuffer: async () => "ok" }));
+  const gainsBeforeReanchor = createdGains.length;
+  emit({ kind: "bed", track: "score", clip: "reanchor.wav", loop: true, volume: 0.7 });
+  await flush();
+  const reanchorEnding = createdGains[gainsBeforeReanchor];
+  const reanchorSource = createdSources[createdSources.length - 1];
+  const reanchorGain = reanchorSource.connectedGain;
+  emit({ kind: "bedEnd", track: "score", delay: 5.0, fade: 0.5 });
+  await flush();
+  assert.deepEqual(reanchorSource.stopped, [25.5]);
+  assert.equal(reanchorEnding.disconnected, false, "delayed bedEnd must not disconnect ending before ended");
+  fakeTime = 22;
+  emit({ kind: "bedEnd", track: "score", delay: 2.0, fade: 0.5 });
+  await flush();
+  assert.deepEqual(reanchorSource.stopped, [25.5, 24.5], "re-anchored bedEnd must reschedule still-playing track");
+  assert.deepEqual(reanchorEnding.calls.slice(-4), [
+    ["cancel", 22],
+    ["set", 1, 22],
+    ["set", 1, 24],
+    ["ramp", 0, 24.5],
+  ]);
+  reanchorSource.emitEnded();
+  assert.equal(reanchorGain.disconnected, true, "ended must disconnect track volume gain");
+  assert.equal(reanchorEnding.disconnected, true, "ended must disconnect track ending gain");
+  emit({ kind: "bedEnd", track: "score", delay: 1.0, fade: 0.2 });
+  await flush();
+  assert.equal(reanchorSource.stopped.length, 2, "bedEnd after ended must be ignored");
+
+  fakeTime = 30;
+  fetchBehavior.set("/clip/hushfade.wav", async () => ({ ok: true, status: 200, arrayBuffer: async () => "ok" }));
+  const gainsBeforeHushFade = createdGains.length;
+  emit({ kind: "bed", track: "hushbed", clip: "hushfade.wav", loop: true, volume: 0.6 });
+  await flush();
+  const hushFadeEnding = createdGains[gainsBeforeHushFade];
+  const hushFadeSource = createdSources[createdSources.length - 1];
+  const hushFadeGain = hushFadeSource.connectedGain;
+  emit({ kind: "bedEnd", track: "hushbed", delay: 4.0, fade: 0.5 });
+  await flush();
+  emit({ kind: "hush" });
+  await flush();
+  assert.equal(hushFadeGain.disconnected, true, "hush must disconnect fading track volume gain");
+  assert.equal(hushFadeEnding.disconnected, true, "hush must disconnect fading track ending gain");
+  assert.equal(hushFadeSource.stopped.includes(null), true, "hush must immediately stop fading track");
+
+  fakeTime = 40;
+  fetchBehavior.set("/clip/replaceA.wav", async () => ({ ok: true, status: 200, arrayBuffer: async () => "ok" }));
+  fetchBehavior.set("/clip/replaceB.wav", async () => ({ ok: true, status: 200, arrayBuffer: async () => "ok" }));
+  const gainsBeforeReplaceA = createdGains.length;
+  emit({ kind: "bed", track: "swap", clip: "replaceA.wav", loop: true, volume: 0.5 });
+  await flush();
+  const replaceAEnding = createdGains[gainsBeforeReplaceA];
+  const replaceASource = createdSources[createdSources.length - 1];
+  const replaceAGain = replaceASource.connectedGain;
+  emit({ kind: "bedEnd", track: "swap", delay: 5.0, fade: 0.5 });
+  await flush();
+  emit({ kind: "bed", track: "swap", clip: "replaceB.wav", loop: true, volume: 0.5 });
+  await flush();
+  const replaceBSource = createdSources[createdSources.length - 1];
+  assert.equal(replaceASource.stopped.includes(null), true, "replacement bed must stop pending fading track");
+  assert.equal(replaceAGain.disconnected, true, "replacement bed must disconnect old volume gain");
+  assert.equal(replaceAEnding.disconnected, true, "replacement bed must disconnect old ending gain");
+  replaceASource.emitEnded();
+  fakeTime = 41;
+  emit({ kind: "bedEnd", track: "swap", delay: 2.0, fade: 0.5 });
+  await flush();
+  assert.deepEqual(replaceBSource.stopped, [43.5], "stale ended event from replaced track must not delete replacement track");
+
+  replaceBSource.stopThrows = true;
+  fakeTime = 42;
+  emit({ kind: "bedEnd", track: "swap", delay: 1.0, fade: 0.2 });
+  await flush();
   process.exit(0);
 })().catch((err) => {
   console.error(err);

@@ -104,6 +104,9 @@ func (studio *Studio) Handler() (http.Handler, error) {
 		}
 		if isFormEncoded(request) {
 			request.Body = http.MaxBytesReader(response, request.Body, maxRequestBodyBytes)
+			if err := request.ParseForm(); err != nil {
+				return fault.Wrap(err, "reading form body")
+			}
 		} else if err := readOptionalJson(response, request, &body); err != nil {
 			return err
 		}
@@ -166,6 +169,9 @@ func (studio *Studio) Handler() (http.Handler, error) {
 		}
 		if isFormEncoded(request) {
 			request.Body = http.MaxBytesReader(response, request.Body, maxRequestBodyBytes)
+			if err := request.ParseForm(); err != nil {
+				return fault.Wrap(err, "reading form body")
+			}
 		} else if err := readOptionalJson(response, request, &body); err != nil {
 			return err
 		}

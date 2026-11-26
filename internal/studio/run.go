@@ -185,6 +185,9 @@ func (run *_Run) follow(sceneIndex int, moment film.Moment) {
 		if moment.Position.Step < len(steps) {
 			skipped = steps[moment.Position.Step].At
 		}
+		if sceneIndex == run.startPoint.SceneIndex && moment.Position == run.startPoint.Position {
+			skipped += run.startPoint.Offset
+		}
 		heard := run.show.heardFrom(playing, skipped)
 		if run.situation.updateRun(run.generation, _RunUpdate{playing: &playing}) {
 			run.situation.tellFor(run.generation, heard...)

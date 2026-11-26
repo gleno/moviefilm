@@ -5,7 +5,7 @@ type Anchor = { name: string; scene: number; at: number };
 type State = { status: string; note?: string; problem?: string; position: Position; scenes: Scene[]; anchors?: Anchor[]; clips?: string[] };
 type Played = { kind: string; track?: string; state?: State; clip?: string; volume?: number; offset?: number; delay?: number; loop?: boolean; fade?: number; sounds?: Played[] };
 type Started = { source: AudioBufferSourceNode; gain: GainNode; startAt: number };
-type Bed = { source: AudioBufferSourceNode; ending: GainNode };
+type Bed = { source: AudioBufferSourceNode; gain: GainNode; ending: GainNode };
 
 function find<T extends HTMLElement>(id: string): T {
   return document.getElementById(id) as T;
@@ -61,7 +61,10 @@ async function startSource(played: Played, into: AudioNode = audio.destination, 
   source.loop = played.loop ?? false;
   gain.gain.value = played.fade ? 0 : volume;
   source.connect(gain).connect(into);
-  source.addEventListener("ended", () => sounding.delete(source));
+  source.addEventListener("ended", () => {
+    sounding.delete(source);
+    gain.disconnect();
+  });
   sounding.add(source);
   const startAt = Math.max(due, audio.currentTime);
   source.start(startAt, offset);
@@ -74,6 +77,7 @@ function stopTrack(running: Promise<Bed | null>) {
     try {
       bed.source.stop();
     } catch {}
+    bed.gain.disconnect();
     bed.ending.disconnect();
     sounding.delete(bed.source);
   });
@@ -91,12 +95,18 @@ function hush() {
   tracks.clear();
 }
 
-async function startTrack(played: Played, trackName: string, trackEpoch: number): Promise<Bed | null> {
+async function startTrack(
+  played: Played,
+  trackName: string,
+  trackEpoch: number,
+  onEnded: () => void,
+): Promise<Bed | null> {
   const ending = audio.createGain();
   ending.connect(audio.destination);
   const started = await startSource(played, ending, () => trackEpochs.get(trackName) !== trackEpoch);
   if (!started) {
     ending.disconnect();
+    onEnded();
     return null;
   }
   const volume = played.volume ?? 1;
@@ -104,7 +114,12 @@ async function startTrack(played: Played, trackName: string, trackEpoch: number)
     started.gain.gain.setValueAtTime(0, started.startAt);
     started.gain.gain.linearRampToValueAtTime(volume, started.startAt + played.fade);
   }
-  return { source: started.source, ending };
+  started.source.addEventListener("ended", () => {
+    started.gain.disconnect();
+    ending.disconnect();
+    onEnded();
+  });
+  return { source: started.source, gain: started.gain, ending };
 }
 
 function endTrack(played: Played) {
@@ -115,15 +130,17 @@ function endTrack(played: Played) {
   const fadesFrom = audio.currentTime + (played.delay ?? 0);
   const silentAt = fadesFrom + (played.fade ?? 0);
   void running.then((ended) => {
-    if (!ended || epoch !== hushEpoch) return;
-    if (tracks.get(trackName) === running) tracks.delete(trackName);
+    if (!ended || epoch !== hushEpoch || tracks.get(trackName) !== running) return;
+    const now = audio.currentTime;
     const level = ended.ending.gain;
     const held = level.value;
-    level.cancelScheduledValues(audio.currentTime);
-    level.setValueAtTime(held, audio.currentTime);
-    level.setValueAtTime(held, Math.max(fadesFrom, audio.currentTime));
-    level.linearRampToValueAtTime(0, Math.max(silentAt, audio.currentTime));
-    ended.source.stop(Math.max(silentAt, audio.currentTime));
+    level.cancelScheduledValues(now);
+    level.setValueAtTime(held, now);
+    level.setValueAtTime(held, Math.max(fadesFrom, now));
+    level.linearRampToValueAtTime(0, Math.max(silentAt, now));
+    try {
+      ended.source.stop(Math.max(silentAt, now));
+    } catch {}
   });
 }
 
@@ -142,7 +159,10 @@ function hear(played: Played) {
       if (previous) stopTrack(previous);
       const nextEpoch = (trackEpochs.get(trackName) ?? 0) + 1;
       trackEpochs.set(trackName, nextEpoch);
-      tracks.set(trackName, startTrack(played, trackName, nextEpoch));
+      const running = startTrack(played, trackName, nextEpoch, () => {
+        if (tracks.get(trackName) === running) tracks.delete(trackName);
+      });
+      tracks.set(trackName, running);
       break;
     }
     case "bedEnd":

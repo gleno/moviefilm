@@ -276,9 +276,21 @@ func (session *_Session) perform(show *_Show, from film.ResolvedPoint) {
 
 func (session *_Session) play() error {
 	state, place := session.situation.snapshot()
-	if state.Status == endedStatus || state.Status == brokenStatus || state.Status == showingStatus {
+	if state.Problem != "" {
+		return fault.Errorf("%s", state.Problem)
+	}
+	if state.Status == brokenStatus {
+		return fault.Errorf("the studio is broken")
+	}
+	if place.show == nil || place.show.ctx == nil {
+		return fault.Errorf("the script is not loaded")
+	}
+	if place.show.ctx.Err() != nil {
+		return fault.Wrap(context.Cause(place.show.ctx), "cannot play")
+	}
+	if state.Status == endedStatus || state.Status == showingStatus {
 		position := place.show.positionAt(place.at)
-		if state.Status == endedStatus || state.Status == brokenStatus {
+		if state.Status == endedStatus {
 			place.at = place.show.clamp(Position{})
 			position = film.Position{}
 		}
@@ -549,12 +561,16 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 	for _, plannedScene := range plannedRange.Scenes {
 		prepared := plannedScene.After(before)
 		prepared.ScenePlay.Strict = request.Strict
+		canonical := isCanonicalFilmedScene(plannedScene.ScenePlay, request, show.loaded.Moviefilm, loaded.Moviefilm, isLiveTake)
+		if canonical {
+			delete(session.filmedScenes, plannedScene.SceneIndex)
+		}
 		filmedScene, filmErr := film.FilmScene(filmCtx, plannedScene.SceneIndex, prepared)
 		if filmErr != nil {
 			return Filmed{}, filmErr
 		}
 		filmedScenes = append(filmedScenes, filmedScene)
-		if isCanonicalFilmedScene(plannedScene.ScenePlay, request, show.loaded.Moviefilm, loaded.Moviefilm, isLiveTake) {
+		if canonical {
 			session.filmedScenes[plannedScene.SceneIndex] = filmedScene
 		}
 		before = filmedScene

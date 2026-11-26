@@ -2,14 +2,29 @@ package studio
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/gleno/ioc"
+
+	"github.com/gleno/moviefilm/internal/ffmpeg"
+	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
+	"github.com/gleno/moviefilm/internal/sound"
+	"github.com/gleno/moviefilm/internal/speech"
 	"github.com/gleno/moviefilm/internal/stage"
 )
 
@@ -206,5 +221,103 @@ func TestFilmDensityRestoreLiveGuardsCanonicalCacheAndHereGoto(test *testing.T) 
 	}
 	if len(assembled.Scenes) != 1 || assembled.Scenes[0] != 0 {
 		test.Fatalf("live take polluted filmedScenes: assembled scenes %v, expected [0]", assembled.Scenes)
+	}
+}
+
+type _ControllableFilmAssembler struct {
+	lock      sync.Mutex
+	inner     film.FilmAssembler
+	failError error
+}
+
+func (assembler *_ControllableFilmAssembler) setFailure(err error) {
+	assembler.lock.Lock()
+	defer assembler.lock.Unlock()
+	assembler.failError = err
+}
+
+func (assembler *_ControllableFilmAssembler) OpenPicture(ctx context.Context, pictureFile film.PictureFile) (film.Picture, error) {
+	assembler.lock.Lock()
+	failError := assembler.failError
+	assembler.lock.Unlock()
+	if failError != nil {
+		return nil, failError
+	}
+	return assembler.inner.OpenPicture(ctx, pictureFile)
+}
+
+func (assembler *_ControllableFilmAssembler) AssembleFilm(ctx context.Context, assembly film.Assembly) error {
+	return assembler.inner.AssembleFilm(ctx, assembly)
+}
+
+func TestFailedCanonicalFilmEvictsCachedSceneAndNonCanonicalDoesNotOverwrite(test *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "text/html")
+		io.WriteString(response, clickPage)
+	}))
+	test.Cleanup(app.Close)
+	work := test.TempDir()
+	path := filepath.Join(work, "script.jaml")
+	writeStudioFile(test, filepath.Join(work, "mfs", "swatch.tsx"), fmt.Sprintf(swatchTemplate, "#ff0000"))
+	writeStudioFile(test, path, fmt.Sprintf(studioScript, app.URL))
+
+	assembler := &_ControllableFilmAssembler{inner: ffmpeg.NewFilmAssembler()}
+	ctx, cancel := context.WithTimeout(test.Context(), 2*time.Minute)
+	test.Cleanup(cancel)
+	opened, err := Open(ctx, Opening{ScriptPath: path, Provide: func(ctx context.Context, loaded script.Script) context.Context {
+		return ioc.WithProvided(ctx, loaded,
+			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
+			ioc.As[sound.Synthesizer](sound.Silent{}),
+			ioc.As[film.FilmAssembler](assembler),
+		)
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { opened.Close() })
+	if problem := opened.State().Problem; problem != "" {
+		test.Fatal(problem)
+	}
+
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro"}); err != nil {
+		test.Fatal(err)
+	}
+	cached, exists := opened.session.filmedScenes[0]
+	if !exists || cached.PictureFile.FrameRate != 30 {
+		test.Fatalf("expected canonical scene 0 cached at 30fps, got exists=%v entry=%+v", exists, cached)
+	}
+
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro", Fps: 15}); err != nil {
+		test.Fatal(err)
+	}
+	afterDraft, exists := opened.session.filmedScenes[0]
+	if !exists || afterDraft.PictureFile.FrameRate != 30 || afterDraft.Played.Length != cached.Played.Length {
+		test.Fatalf("draft fps take overwrote canonical filmedScenes[0]: got exists=%v fps=%v len=%v", exists, afterDraft.PictureFile.FrameRate, afterDraft.Played.Length)
+	}
+
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro_red..intro_blue"}); err != nil {
+		test.Fatal(err)
+	}
+	afterSlice, exists := opened.session.filmedScenes[0]
+	if !exists || afterSlice.Played.Length != cached.Played.Length || afterSlice.PlannedScene.ScenePlay.To != nil {
+		test.Fatalf("sliced take overwrote canonical filmedScenes[0]: got exists=%v len=%v to=%v", exists, afterSlice.Played.Length, afterSlice.PlannedScene.ScenePlay.To)
+	}
+
+	assembler.setFailure(errors.New("encoder failed"))
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro", Fps: 15}); err == nil {
+		test.Fatal("expected failed draft take to return error")
+	}
+	if _, exists := opened.session.filmedScenes[0]; !exists {
+		test.Fatal("failed non-canonical take evicted canonical filmedScenes[0]")
+	}
+
+	if _, err := opened.Film(test.Context(), FilmRequest{Only: "intro"}); err == nil || !strings.Contains(err.Error(), "encoder failed") {
+		test.Fatalf("expected failed canonical take to return encoder error, got %v", err)
+	}
+	if _, exists := opened.session.filmedScenes[0]; exists {
+		test.Fatal("failed canonical take left stale entry in filmedScenes[0]")
+	}
+	if _, err := opened.Assemble(test.Context(), ""); err == nil {
+		test.Fatal("expected assemble to fail after failed canonical take evicted filmedScenes[0]")
 	}
 }
