@@ -377,6 +377,12 @@ func (stage *Stage) takeConsoleErrors() []string {
 	return consoleErrors
 }
 
+func (stage *Stage) peekConsoleErrors() []string {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	return slices.Clone(stage.consoleErrors)
+}
+
 func (stage *Stage) clearErrors() {
 	stage.lock.Lock()
 	defer stage.lock.Unlock()
@@ -390,6 +396,12 @@ func (stage *Stage) takePageErrors() []string {
 	pageErrors := stage.pageErrors
 	stage.pageErrors = nil
 	return pageErrors
+}
+
+func (stage *Stage) peekPageErrors() []string {
+	stage.lock.Lock()
+	defer stage.lock.Unlock()
+	return slices.Clone(stage.pageErrors)
 }
 
 func (stage *Stage) takePageError() error {

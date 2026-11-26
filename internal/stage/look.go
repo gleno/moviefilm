@@ -77,6 +77,14 @@ func (report AuditReport) WarningError() error {
 }
 
 func (stage *Stage) Audit() (AuditReport, error) {
+	return stage.audit(true)
+}
+
+func (stage *Stage) PeekAudit() (AuditReport, error) {
+	return stage.audit(false)
+}
+
+func (stage *Stage) audit(drain bool) (AuditReport, error) {
 	if _, err := stage.call("afterPaint"); err != nil {
 		return AuditReport{}, err
 	}
@@ -101,11 +109,17 @@ func (stage *Stage) Audit() (AuditReport, error) {
 	if diagnostics == nil {
 		diagnostics = []film.Diagnostic{}
 	}
-	pageErrors := stage.takePageErrors()
+	var pageErrors, consoleErrors []string
+	if drain {
+		pageErrors = stage.takePageErrors()
+		consoleErrors = stage.takeConsoleErrors()
+	} else {
+		pageErrors = stage.peekPageErrors()
+		consoleErrors = stage.peekConsoleErrors()
+	}
 	if pageErrors == nil {
 		pageErrors = []string{}
 	}
-	consoleErrors := stage.takeConsoleErrors()
 	if consoleErrors == nil {
 		consoleErrors = []string{}
 	}

@@ -37,6 +37,8 @@ type ScenePlay struct {
 	IncludeAtStop bool
 	OpensOn       []byte
 	FromLive      bool
+	LiveTake      bool
+	NonCanonical  bool
 	Strict        bool
 }
 
