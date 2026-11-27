@@ -18,13 +18,20 @@ type _FrameClock struct {
 	frameRate film.FrameRate
 	started   time.Time
 
-	lock    sync.Mutex
-	frames  int
-	stepped chan struct{}
+	lock          sync.Mutex
+	frames        int
+	stepped       chan struct{}
+	waiters       int
+	waiterArrived chan struct{}
 }
 
 func newFrameClock(frameRate film.FrameRate) *_FrameClock {
-	return &_FrameClock{frameRate: frameRate, started: time.Now(), stepped: make(chan struct{})}
+	return &_FrameClock{
+		frameRate:     frameRate,
+		started:       time.Now(),
+		stepped:       make(chan struct{}),
+		waiterArrived: make(chan struct{}, 1),
+	}
 }
 
 func (clock *_FrameClock) Now() time.Time {
@@ -41,14 +48,48 @@ func (clock *_FrameClock) SleepUntil(ctx context.Context, at time.Time) error {
 	for {
 		clock.lock.Lock()
 		now, stepped := clock.started.Add(clock.frameRate.LengthOf(clock.frames)), clock.stepped
-		clock.lock.Unlock()
 		if !at.After(now) {
+			clock.lock.Unlock()
 			return nil
 		}
+		if err := ctx.Err(); err != nil {
+			clock.lock.Unlock()
+			return err
+		}
+		clock.waiters++
+		select {
+		case clock.waiterArrived <- struct{}{}:
+		default:
+		}
+		clock.lock.Unlock()
 		select {
 		case <-stepped:
 		case <-ctx.Done():
+			clock.lock.Lock()
+			if clock.stepped == stepped && clock.waiters > 0 {
+				clock.waiters--
+			}
+			clock.lock.Unlock()
 			return ctx.Err()
+		}
+	}
+}
+
+func (clock *_FrameClock) waitForSleeper(cut <-chan struct{}) bool {
+	for {
+		if isCut(cut) {
+			return false
+		}
+		clock.lock.Lock()
+		if clock.waiters > 0 {
+			clock.lock.Unlock()
+			return true
+		}
+		clock.lock.Unlock()
+		select {
+		case <-clock.waiterArrived:
+		case <-cut:
+			return false
 		}
 	}
 }
@@ -57,6 +98,7 @@ func (clock *_FrameClock) step() {
 	clock.lock.Lock()
 	defer clock.lock.Unlock()
 	clock.frames++
+	clock.waiters = 0
 	close(clock.stepped)
 	clock.stepped = make(chan struct{})
 }
@@ -115,6 +157,11 @@ func (camera *_Camera) film() error {
 		if camera.maxLength != nil && camera.clock.length() >= *camera.maxLength {
 			<-camera.cut
 			return nil
+		}
+		if camera.picture == nil {
+			if !camera.clock.waitForSleeper(camera.cut) {
+				return nil
+			}
 		}
 		due := time.Now().Add(frameRate.LengthOf(1))
 		stopped, err := camera.stage.stepPageClocks(frameRate.LengthOf(frame)-frameRate.LengthOf(frame-1), camera.cut)

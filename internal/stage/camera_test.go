@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gleno/ioc"
 	"github.com/mxschmitt/playwright-go"
 
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 )
 
 func capturedAt(at time.Time) playwright.OnFrame {
@@ -249,6 +251,16 @@ func TestCameraStopFilmingWaitsForInFlightStepHeldEvaluation(test *testing.T) {
 	}}
 	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
 	clock := newFrameClock(50)
+	sleepCtx, cancelSleep := context.WithCancel(test.Context())
+	sleepDone := make(chan struct{})
+	go func() {
+		defer close(sleepDone)
+		_ = clock.SleepUntil(sleepCtx, clock.Now().Add(time.Second))
+	}()
+	test.Cleanup(func() {
+		cancelSleep()
+		<-sleepDone
+	})
 	camera, err := stage.startFilming(clock, nil, nil, true, nil, func(error) {})
 	if err != nil {
 		test.Fatal(err)
@@ -412,5 +424,251 @@ func TestCameraInEveryFrameWithoutMainFrameDoesNotDeadlock(test *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		test.Fatal("inEveryFrame deadlocked on empty frames")
+	}
+}
+
+func TestFilmPerformanceWhileHeldDoesNotDeadlockWhenCameraStepsBeforeFirstStretch(test *testing.T) {
+	main := &_StubFrame{}
+	stage := &Stage{
+		page:     &_StubPage{main: main, frames: []playwright.Frame{main}},
+		devtools: &_StubDevtools{shot: base64.StdEncoding.EncodeToString([]byte{1})},
+	}
+	clock := newFrameClock(30)
+	ctx, fail := context.WithCancelCause(ioc.WithProvided(test.Context(), script.Script{}, ioc.As[film.PlayClock](clock)))
+	defer fail(nil)
+
+	stopPosition := film.Position{Stretch: 0, Step: 0}
+	stopOffset := 100 * time.Millisecond
+	limit := stopOffset
+	scenePlay := film.ScenePlay{
+		FromLive:  true,
+		From:      stopPosition,
+		To:        &stopPosition,
+		ToOffset:  &stopOffset,
+		Stretches: []film.Stretch{{Length: time.Second}},
+	}
+
+	type _RunResult struct {
+		length time.Duration
+		err    error
+	}
+	finished := make(chan _RunResult, 1)
+	go func() {
+		var camera *_Camera
+		var playErr error
+		for moment, err := range stage.Perform(ctx, scenePlay) {
+			if err != nil {
+				playErr = err
+				break
+			}
+			if moment.Kind == film.SceneSet {
+				camera, playErr = stage.startFilming(clock, &_RecordedPicture{}, nil, true, &limit, fail)
+				if playErr != nil {
+					break
+				}
+				deadline := time.Now().Add(2 * time.Second)
+				for clock.length() == 0 && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				if clock.length() == 0 {
+					playErr = context.DeadlineExceeded
+					break
+				}
+			}
+		}
+		if camera == nil {
+			finished <- _RunResult{err: playErr}
+			return
+		}
+		length, stopErr := camera.stopFilming()
+		if playErr != nil {
+			finished <- _RunResult{length: length, err: playErr}
+			return
+		}
+		finished <- _RunResult{length: length, err: stopErr}
+	}()
+
+	select {
+	case result := <-finished:
+		if result.err != nil {
+			test.Fatalf("Perform with pre-stepped camera failed: %v", result.err)
+		}
+		if result.length < limit {
+			test.Errorf("stopped camera reported length %s, want >= %s", result.length, limit)
+		}
+	case <-time.After(3 * time.Second):
+		fail(context.DeadlineExceeded)
+		test.Fatal("Perform deadlocked when camera stepped before first stretch read clock")
+	}
+}
+
+func TestNilPictureCameraWaitsForSleeperBeforeSteppingClock(test *testing.T) {
+	var stepCalls atomic.Int32
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		if expression == stepHeldPageClock {
+			stepCalls.Add(1)
+		}
+		return nil, nil
+	}}
+	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
+	clock := newFrameClock(30)
+	limit := 40 * time.Millisecond
+	camera, err := stage.startFilming(clock, nil, nil, true, &limit, func(error) {})
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer camera.end()
+
+	time.Sleep(40 * time.Millisecond)
+	if calls := stepCalls.Load(); calls != 0 {
+		test.Fatalf("nil-picture camera stepped page clocks %d times before any sleeper entered SleepUntil", calls)
+	}
+	if length := clock.length(); length != 0 {
+		test.Fatalf("nil-picture camera advanced clock to %s before any sleeper entered SleepUntil", length)
+	}
+
+	if err := clock.SleepUntil(test.Context(), clock.Now().Add(limit)); err != nil {
+		test.Fatal(err)
+	}
+	length, err := camera.stopFilming()
+	if err != nil {
+		test.Fatal(err)
+	}
+	if length < limit {
+		test.Errorf("clock stopped at %s, want >= %s", length, limit)
+	}
+	if calls := stepCalls.Load(); calls == 0 {
+		test.Errorf("expected nil-picture camera to step page clocks once sleeper arrived")
+	}
+}
+
+type _TrackedClock struct {
+	lock   sync.Mutex
+	active int
+	deltas []int
+}
+
+func (clock *_TrackedClock) Now() time.Time { return time.Time{} }
+
+func (clock *_TrackedClock) SleepUntil(context.Context, time.Time) error { return nil }
+
+func (clock *_TrackedClock) AdjustActive(delta int) {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	clock.active += delta
+	clock.deltas = append(clock.deltas, delta)
+}
+
+func (clock *_TrackedClock) snapshot() (int, []int) {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	return clock.active, append([]int(nil), clock.deltas...)
+}
+
+func TestRunConcurrentBranchesTracksActiveDeltaOnClock(test *testing.T) {
+	clock := &_TrackedClock{active: 1}
+	performance := &_Performance{
+		hands: _Hands{ctx: test.Context(), clock: clock},
+		tell:  func(film.Moment) error { return nil },
+	}
+
+	const branchCount = 3
+	allStarted := make(chan struct{}, branchCount)
+	releases := make([]chan struct{}, branchCount)
+	for index := range releases {
+		releases[index] = make(chan struct{})
+	}
+	observedAtStart := make([]int, branchCount)
+	runners := make([]func(child *_Performance) error, branchCount)
+	for index := range branchCount {
+		branchIndex := index
+		runners[index] = func(child *_Performance) error {
+			active, _ := clock.snapshot()
+			observedAtStart[branchIndex] = active
+			allStarted <- struct{}{}
+			<-releases[branchIndex]
+			return nil
+		}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- performance.runConcurrentBranches(runners)
+	}()
+
+	for range branchCount {
+		select {
+		case <-allStarted:
+		case <-time.After(2 * time.Second):
+			test.Fatal("branches did not start")
+		}
+	}
+
+	activeWhileAllRunning, deltasWhileAllRunning := clock.snapshot()
+	if activeWhileAllRunning != branchCount {
+		test.Errorf("active count while %d branches running = %d, want %d", branchCount, activeWhileAllRunning, branchCount)
+	}
+	if len(deltasWhileAllRunning) != 1 || deltasWhileAllRunning[0] != branchCount-1 {
+		test.Errorf("deltas before branches exited = %v, want [%d]", deltasWhileAllRunning, branchCount-1)
+	}
+	for index, seen := range observedAtStart {
+		if seen != branchCount {
+			test.Errorf("branch %d observed active=%d at start, want %d", index, seen, branchCount)
+		}
+	}
+
+	close(releases[0])
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		active, _ := clock.snapshot()
+		if active == branchCount-1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			test.Fatalf("after first branch exited, active=%d, want %d", active, branchCount-1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releases[1])
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		active, _ := clock.snapshot()
+		if active == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			test.Fatalf("after second branch exited, active=%d, want 1", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	close(releases[2])
+	select {
+	case err := <-done:
+		if err != nil {
+			test.Fatalf("runConcurrentBranches failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("runConcurrentBranches did not finish")
+	}
+
+	finalActive, finalDeltas := clock.snapshot()
+	if finalActive != 1 {
+		test.Errorf("final active count = %d, want 1", finalActive)
+	}
+	wantDeltas := []int{branchCount - 1, -1, -1}
+	if len(finalDeltas) != len(wantDeltas) {
+		test.Fatalf("recorded AdjustActive deltas = %v, want %v", finalDeltas, wantDeltas)
+	}
+	netDelta := 0
+	for index, delta := range finalDeltas {
+		if delta != wantDeltas[index] {
+			test.Errorf("delta[%d] = %d, want %d (all=%v)", index, delta, wantDeltas[index], finalDeltas)
+		}
+		netDelta += delta
+	}
+	if netDelta != 0 {
+		test.Errorf("net AdjustActive delta = %d, want 0", netDelta)
 	}
 }

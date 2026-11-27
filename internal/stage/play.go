@@ -161,7 +161,8 @@ func (performance *_Performance) play() error {
 			}
 		}
 	}
-	if err := performance.tell(film.Moment{Kind: film.SceneSet, At: performance.hands.clock.Now()}); err != nil {
+	sceneSetAt := performance.hands.clock.Now()
+	if err := performance.tell(film.Moment{Kind: film.SceneSet, At: sceneSetAt}); err != nil {
 		return err
 	}
 	endStretch := len(scenePlay.Stretches) - 1
@@ -172,10 +173,12 @@ func (performance *_Performance) play() error {
 		from := film.Position{Stretch: index}
 		var fromOffset time.Duration
 		var stretchRemaining []_RemainingBranch
+		var startAt *time.Time
 		if index == scenePlay.From.Stretch {
 			from.Step = scenePlay.From.Step
 			fromOffset = scenePlay.FromOffset
 			stretchRemaining = remainingBranches
+			startAt = &sceneSetAt
 		}
 		var toStep *int
 		var toOffset time.Duration
@@ -186,7 +189,7 @@ func (performance *_Performance) play() error {
 				toOffset = *scenePlay.ToOffset
 			}
 		}
-		stopped, err := performance.playStretch(scenePlay.Stretches[index], from, fromOffset, toStep, toOffset, stretchRemaining)
+		stopped, err := performance.playStretch(scenePlay.Stretches[index], from, fromOffset, toStep, toOffset, stretchRemaining, startAt)
 		if err != nil {
 			return err
 		}
@@ -707,7 +710,7 @@ func (performance *_Performance) splitStepsAtOffset(steps []script.Step, fromOff
 	return actions, nil
 }
 
-func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position, fromOffset time.Duration, toStep *int, toOffset time.Duration, remainingBranches []_RemainingBranch) (bool, error) {
+func (performance *_Performance) playStretch(stretch film.Stretch, from film.Position, fromOffset time.Duration, toStep *int, toOffset time.Duration, remainingBranches []_RemainingBranch, startAt *time.Time) (bool, error) {
 	clock := performance.hands.clock
 	var baseAt time.Duration
 	if from.Step < len(stretch.Steps) {
@@ -717,7 +720,11 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	} else {
 		baseAt = stretch.Length + fromOffset
 	}
-	started := clock.Now().Add(-baseAt)
+	now := clock.Now()
+	if startAt != nil {
+		now = *startAt
+	}
+	started := now.Add(-baseAt)
 	if err := performance.tell(film.Moment{Kind: film.StretchStarted, At: started, Position: from}); err != nil {
 		return false, err
 	}
@@ -908,6 +915,10 @@ func (performance *_Performance) runRemainingBranches(branches []_RemainingBranc
 	return performance.runConcurrentBranches(runners)
 }
 
+type _ActiveTracker interface {
+	AdjustActive(int)
+}
+
 func (performance *_Performance) runConcurrentBranches(runners []func(child *_Performance) error) error {
 	if len(runners) == 0 {
 		return nil
@@ -922,6 +933,12 @@ func (performance *_Performance) runConcurrentBranches(runners []func(child *_Pe
 			performance.hands.markStopped()
 		}
 		return err
+	}
+	tracker, tracksActive := performance.hands.clock.(_ActiveTracker)
+	var remaining atomic.Int32
+	if tracksActive {
+		tracker.AdjustActive(len(runners) - 1)
+		remaining.Store(int32(len(runners)))
 	}
 	ctx, cancel := context.WithCancel(performance.hands.ctx)
 	defer cancel()
@@ -945,6 +962,13 @@ func (performance *_Performance) runConcurrentBranches(runners []func(child *_Pe
 		waitGroup.Add(1)
 		go func(run func(child *_Performance) error) {
 			defer waitGroup.Done()
+			if tracksActive {
+				defer func() {
+					if remaining.Add(-1) > 0 {
+						tracker.AdjustActive(-1)
+					}
+				}()
+			}
 			var branchStopped bool
 			childHands := performance.hands
 			childHands.ctx = ctx
