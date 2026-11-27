@@ -468,3 +468,82 @@ func TestSeparateFilmingOfDissolvingKeptBrowserScenePreservesPreviousClosingCurt
 		test.Fatalf("dissolving kept_page opened on %v, expected red closing frame of mid_card", firstColor)
 	}
 }
+
+func TestPerformStepSettlesPlayingGotoBeforeActingOnAppFrame(test *testing.T) {
+	opened := openStudio(test)
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", true); err != nil {
+		test.Fatal(err)
+	}
+	if err := opened.studio.PerformStep(test.Context(), `{click: "#go"}`); err != nil {
+		test.Fatal(err)
+	}
+	if state := opened.studio.State(); state.Status != showingStatus {
+		test.Fatalf("expected status %q after PerformStep, got %q", showingStatus, state.Status)
+	}
+	answer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#done').length`})
+	if err != nil {
+		test.Fatal(err)
+	}
+	count, parseErr := strconv.Atoi(fmt.Sprint(answer.(map[string]any)["result"]))
+	if parseErr != nil || count < 1 {
+		test.Fatalf("expected #done to appear after PerformStep click, got %+v (%v)", answer, parseErr)
+	}
+}
+
+func TestLiveFilmAndShotSettlePlayingGotoBeforeCapturingHereRange(test *testing.T) {
+	opened := openStudio(test)
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", true); err != nil {
+		test.Fatal(err)
+	}
+	filmed, err := opened.studio.Film(test.Context(), FilmRequest{Only: "here..after_click"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if filmed.Duration <= 0 {
+		test.Fatalf("expected positive duration for live film after playing goto, got %+v", filmed)
+	}
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", true); err != nil {
+		test.Fatal(err)
+	}
+	shot, err := opened.studio.Shot(test.Context(), ShotRequest{Only: "here..after_click", Every: "250ms"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(shot.Jpeg) == 0 {
+		test.Fatal("expected non-empty JPEG strip for live shot after playing goto")
+	}
+}
+
+func TestShotOnlyUpdatesStudioPositionToCapturedRange(test *testing.T) {
+	opened := openStudio(test)
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := opened.studio.Shot(test.Context(), ShotRequest{Only: "intro", Every: "250ms"}); err != nil {
+		test.Fatal(err)
+	}
+	state := opened.studio.State()
+	if state.Position.Scene != 0 || state.Position.SceneId != "intro" {
+		test.Fatalf("Shot(Only: intro) left position at %+v, expected scene 0 (intro)", state.Position)
+	}
+
+	if _, err := opened.studio.Shot(test.Context(), ShotRequest{Only: "intro_red..intro_blue", Every: "250ms"}); err != nil {
+		test.Fatal(err)
+	}
+	state = opened.studio.State()
+	if state.Position.Scene != 0 || state.Position.SceneId != "intro" || state.Position.Beat != 1 {
+		test.Fatalf("Shot(Only: intro_red..intro_blue) left position at %+v, expected scene 0 beat 1", state.Position)
+	}
+
+	if _, err := opened.studio.Shot(test.Context(), ShotRequest{Only: "intro..after_click", Every: "500ms"}); err != nil {
+		test.Fatal(err)
+	}
+	state = opened.studio.State()
+	if state.Position.Scene != 1 || state.Position.SceneId != "click_scene" {
+		test.Fatalf("Shot(Only: intro..after_click) left position at %+v, expected scene 1 (click_scene)", state.Position)
+	}
+}

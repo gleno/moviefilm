@@ -315,6 +315,9 @@ func (session *_Session) pause() {
 }
 
 func (session *_Session) gotoAddress(ctx context.Context, written string, play bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	state, place := session.situation.snapshot()
 	show, err := readyShow(state, place, "goto")
 	if err != nil {
@@ -390,7 +393,39 @@ func (session *_Session) shootLive(ctx context.Context, at string) (ShotResult, 
 	return result, err
 }
 
+func isLiveRangeChoice(chosen script.Range) bool {
+	return chosen.From != nil && chosen.From.HasAnchor && chosen.From.Anchor == "here" && chosen.From.Offset == 0
+}
+
+func (session *_Session) settleLive(ctx context.Context, action string) (State, _Place, *_Show, bool, error) {
+	wasPlaying := !session.clock.paused()
+	if wasPlaying {
+		session.clock.pause()
+	}
+	if err := session.awaitStillness(ctx); err != nil {
+		if wasPlaying {
+			session.clock.resume()
+		}
+		return State{}, _Place{}, nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		if wasPlaying {
+			session.clock.resume()
+		}
+		return State{}, _Place{}, nil, false, err
+	}
+	state, place := session.situation.snapshot()
+	show, err := readyShow(state, place, action)
+	if err != nil {
+		return State{}, _Place{}, nil, false, err
+	}
+	return state, place, show, wasPlaying, nil
+}
+
 func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotResult, error) {
+	if err := ctx.Err(); err != nil {
+		return ShotResult{}, err
+	}
 	state, place := session.situation.snapshot()
 	show, err := readyShow(state, place, "shoot")
 	if err != nil {
@@ -400,9 +435,6 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 	if request.Template != "" {
 		shown, err := parseShown(show.loaded, request)
 		if err != nil {
-			return ShotResult{}, err
-		}
-		if err := ctx.Err(); err != nil {
 			return ShotResult{}, err
 		}
 		session.situation.enter(_Showing{_Place: place})
@@ -426,17 +458,38 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 		if err != nil {
 			return ShotResult{}, err
 		}
+		wasPlaying := false
+		if isLiveRangeChoice(chosen) {
+			var settleErr error
+			_, place, show, wasPlaying, settleErr = session.settleLive(ctx, "shoot")
+			if settleErr != nil {
+				return ShotResult{}, settleErr
+			}
+		}
 		commandCtx, cancelCommand := session.commandContext(ctx, show.ctx)
 		defer cancelCommand()
 		plannedRange, err := session.planRangeForContext(commandCtx, show.loaded, show, place, chosen)
 		if err != nil {
+			if wasPlaying {
+				session.clock.resume()
+			}
 			return ShotResult{}, err
 		}
-		session.situation.enter(_Showing{_Place: place})
+		first := plannedRange.Scenes[0]
+		firstPlace := _Place{show: show, at: show.clamp(Position{Scene: first.SceneIndex, Beat: show.nearestBeat(first.SceneIndex, first.ScenePlay.From)})}
+		session.situation.enter(_Showing{_Place: firstPlace})
+		defer func() {
+			last := plannedRange.Scenes[len(plannedRange.Scenes)-1]
+			lastBeat := 0
+			if last.ScenePlay.To != nil {
+				lastBeat = show.nearestBeat(last.SceneIndex, *last.ScenePlay.To)
+			}
+			session.situation.enter(_Showing{_Place: _Place{show: show, at: show.clamp(Position{Scene: last.SceneIndex, Beat: lastBeat})}})
+		}()
 		if err := session.stopWatchingStage(); err != nil {
 			return ShotResult{}, err
 		}
-		isLiveRange := len(plannedRange.Scenes) > 0 && plannedRange.Scenes[0].ScenePlay.FromLive
+		isLiveRange := first.ScenePlay.FromLive
 		if !isLiveRange {
 			if err := session.stage.ResetApp(); err != nil {
 				watchErr := session.watchStage()
@@ -489,6 +542,9 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 }
 
 func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (filmed Filmed, err error) {
+	if err := ctx.Err(); err != nil {
+		return Filmed{}, err
+	}
 	state, place := session.situation.snapshot()
 	show, readyErr := readyShow(state, place, "film")
 	if readyErr != nil {
@@ -514,6 +570,27 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 		loaded.Moviefilm = updated
 	}
 
+	var chosen script.Range
+	hasRange := request.Only != ""
+	wasPlaying := false
+	if hasRange {
+		var parseErr error
+		chosen, parseErr = script.ParseRange(request.Only)
+		if parseErr != nil {
+			return Filmed{}, parseErr
+		}
+		if isLiveRangeChoice(chosen) {
+			if request.Density != 0 {
+				return Filmed{}, fault.Errorf("cannot override density on a live take from here")
+			}
+			var settleErr error
+			_, place, show, wasPlaying, settleErr = session.settleLive(ctx, "film")
+			if settleErr != nil {
+				return Filmed{}, settleErr
+			}
+		}
+	}
+
 	filmBase, cancelFilm := context.WithCancelCause(ctx)
 	defer cancelFilm(nil)
 	if parent := session.showParent(); parent != nil {
@@ -529,21 +606,23 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 	filmCtx := ioc.WithProvided(session.opening.Provide(filmBase, loaded), ioc.As[film.ScenePlayer](session.stage))
 
 	var plannedRange film.PlannedRange
-	if request.Only == "" {
+	if !hasRange {
 		plannedRange, err = film.PlanRange(filmCtx, nil)
 	} else {
-		chosen, parseErr := script.ParseRange(request.Only)
-		if parseErr != nil {
-			return Filmed{}, parseErr
-		}
 		plannedRange, err = session.planRangeForContext(filmCtx, loaded, show, place, chosen)
 	}
 	if err != nil {
+		if wasPlaying {
+			session.clock.resume()
+		}
 		return Filmed{}, err
 	}
 
 	isLiveTake := len(plannedRange.Scenes) > 0 && plannedRange.Scenes[0].ScenePlay.FromLive
 	if isLiveTake && request.Density != 0 {
+		if wasPlaying {
+			session.clock.resume()
+		}
 		return Filmed{}, fault.Errorf("cannot override density on a live take from here")
 	}
 
@@ -684,6 +763,9 @@ func isCanonicalFilmedScene(scenePlay film.ScenePlay, request FilmRequest, canon
 }
 
 func (session *_Session) assemble(ctx context.Context, output string) (Assembled, error) {
+	if err := ctx.Err(); err != nil {
+		return Assembled{}, err
+	}
 	scenes := slices.Sorted(maps.Keys(session.filmedScenes))
 	if len(scenes) == 0 {
 		return Assembled{}, fault.Errorf("no scene has been filmed yet")
@@ -722,14 +804,10 @@ func (session *_Session) planRangeForContext(ctx context.Context, loaded script.
 }
 
 func (session *_Session) performStep(ctx context.Context, written string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	state, place := session.situation.snapshot()
-	if _, err := readyShow(state, place, "perform step"); err != nil {
-		return err
-	}
-	if err := session.awaitStillness(ctx); err != nil {
-		return err
-	}
-	state, place = session.situation.snapshot()
 	show, err := readyShow(state, place, "perform step")
 	if err != nil {
 		return err
@@ -741,6 +819,10 @@ func (session *_Session) performStep(ctx context.Context, written string) error 
 	act := step.Act()
 	if act == nil {
 		return fault.Errorf("step %q has no live action", written)
+	}
+	_, place, show, _, err = session.settleLive(ctx, "perform step")
+	if err != nil {
+		return err
 	}
 	session.clock.pause()
 	session.situation.enter(_Showing{_Place: place})

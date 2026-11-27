@@ -15,6 +15,7 @@ import (
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/sound"
+	"github.com/gleno/moviefilm/internal/stage"
 )
 
 type _ObservedPhase struct {
@@ -678,25 +679,30 @@ func TestSessionCommandContextBridgesCallerAndShowParentCancellation(test *testi
 func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *testing.T) {
 	situation := newSituation()
 	show := &_Show{
-		ctx:           test.Context(),
-		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
-		beats:         [][]film.Position{{{}}},
+		ctx: test.Context(),
+		plannedScenes: []film.PlannedScene{
+			{SceneIndex: 0, ScenePlay: film.ScenePlay{Scene: script.Scene{Id: "intro"}}},
+		},
+		beats: [][]film.Position{{{}}},
 	}
 	clock := newPausedClock()
 	done := make(chan struct{})
+	runCancelled := false
 	run := &_Run{
 		situation: situation,
 		clock:     clock,
 		show:      show,
-		cancel:    func() { close(done) },
+		cancel:    func() { runCancelled = true; close(done) },
 		done:      done,
 	}
 	situation.enter(run)
+	initialState := situation.state()
 	studio := &Studio{
 		session: &_Session{
-			root:      test.Context(),
-			clock:     clock,
-			situation: situation,
+			root:         test.Context(),
+			clock:        clock,
+			situation:    situation,
+			filmedScenes: map[int]film.FilmedScene{0: {}},
 		},
 		situation: situation,
 	}
@@ -713,11 +719,39 @@ func TestStudioInspectAuditShootAndPerformStepRespectCancelledContext(test *test
 	if _, err := studio.PeekAudit(cancelled); !errors.Is(err, context.Canceled) {
 		test.Fatalf("PeekAudit expected context.Canceled, got %v", err)
 	}
+	if err := studio.Goto(cancelled, "0", false); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Goto(paused) expected context.Canceled, got %v", err)
+	}
+	if err := studio.Goto(cancelled, "0", true); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Goto(play) expected context.Canceled, got %v", err)
+	}
 	if _, err := studio.Shot(cancelled, ShotRequest{}); !errors.Is(err, context.Canceled) {
-		test.Fatalf("Shot expected context.Canceled, got %v", err)
+		test.Fatalf("Shot(here) expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Shot(cancelled, ShotRequest{At: "0"}); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Shot(At) expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Shot(cancelled, ShotRequest{Only: "intro"}); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Shot(Only) expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Film(cancelled, FilmRequest{Only: "intro"}); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Film(Only) expected context.Canceled, got %v", err)
+	}
+	if _, err := studio.Assemble(cancelled, ""); !errors.Is(err, context.Canceled) {
+		test.Fatalf("Assemble expected context.Canceled, got %v", err)
 	}
 	if err := studio.PerformStep(cancelled, `{click: "#go"}`); !errors.Is(err, context.Canceled) {
 		test.Fatalf("PerformStep expected context.Canceled, got %v", err)
+	}
+	if runCancelled {
+		test.Fatal("cancelled command cancelled the active run")
+	}
+	if !clock.paused() {
+		test.Fatal("cancelled command mutated the clock")
+	}
+	afterState := situation.state()
+	if afterState.Status != initialState.Status || afterState.Position != initialState.Position || afterState.Problem != initialState.Problem {
+		test.Fatalf("cancelled command mutated state from %+v to %+v", initialState, afterState)
 	}
 	situation.close()
 }
@@ -1360,4 +1394,378 @@ func TestPrepareSceneForFilmMarksNonCanonicalAndLiveTakeFlags(test *testing.T) {
 	if isCanonical || !preparedLiveFollowUp.ScenePlay.NonCanonical || !preparedLiveFollowUp.ScenePlay.LiveTake {
 		test.Fatalf("live follow-up scene prepared as canonical=%v nonCanonical=%v liveTake=%v", isCanonical, preparedLiveFollowUp.ScenePlay.NonCanonical, preparedLiveFollowUp.ScenePlay.LiveTake)
 	}
+}
+
+func TestSessionPerformStepPausesPlayingRunWaitsForStillnessAndResumesOnCancel(test *testing.T) {
+	situation := newSituation()
+	clock := newPausedClock()
+	clock.resume()
+	doneFirst := make(chan struct{})
+	runFirstCancelled := false
+	showFirst := &_Show{
+		ctx:           test.Context(),
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	runFirst := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      showFirst,
+		cancel:    func() { runFirstCancelled = true; close(doneFirst) },
+		done:      doneFirst,
+	}
+	situation.enter(runFirst)
+	session := &_Session{
+		root:      test.Context(),
+		clock:     clock,
+		situation: situation,
+	}
+
+	if err := session.performStep(test.Context(), `{say: "not an action"}`); err == nil {
+		test.Fatal("expected non-action step to be rejected")
+	}
+	if clock.paused() {
+		test.Fatal("rejected step paused the playing clock")
+	}
+
+	waitCtx, cancelWait := context.WithCancel(test.Context())
+	cancelledErr := make(chan error, 1)
+	go func() {
+		cancelledErr <- session.performStep(waitCtx, `{click: "#go"}`)
+	}()
+
+	select {
+	case err := <-cancelledErr:
+		test.Fatalf("performStep returned while playing run had held == 0: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !clock.paused() {
+		test.Fatal("expected performStep to pause playing clock while awaiting stillness")
+	}
+	if runFirstCancelled {
+		test.Fatal("performStep cancelled active run before stillness")
+	}
+
+	cancelWait()
+	select {
+	case err := <-cancelledErr:
+		if !errors.Is(err, context.Canceled) {
+			test.Fatalf("expected context.Canceled from cancelled performStep wait, got %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("performStep did not exit on context cancel")
+	}
+	if clock.paused() {
+		test.Fatal("expected cancelled performStep to resume previously playing clock")
+	}
+	if runFirstCancelled {
+		test.Fatal("cancelled performStep killed active run")
+	}
+
+	showHoldCtx, cancelShowHold := context.WithCancelCause(test.Context())
+	doneHold := make(chan struct{})
+	showHold := &_Show{
+		ctx:           showHoldCtx,
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	runHold := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      showHold,
+		cancel:    func() { close(doneHold) },
+		done:      doneHold,
+	}
+	situation.enter(runHold)
+
+	holdErr := make(chan error, 1)
+	go func() {
+		holdErr <- session.performStep(test.Context(), `{click: "#go"}`)
+	}()
+
+	select {
+	case err := <-holdErr:
+		test.Fatalf("performStep returned before held sleep: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !clock.paused() {
+		test.Fatal("expected performStep to pause clock before held sleep")
+	}
+	cancelShowHold(errors.New("settled-after-hold"))
+	select {
+	case err := <-holdErr:
+		test.Fatalf("performStep returned before held sleep even after show context cancelled: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	sleepCtx, cancelSleep := context.WithCancel(test.Context())
+	sleepDone := make(chan struct{})
+	go func() {
+		defer close(sleepDone)
+		_ = clock.SleepUntil(sleepCtx, clock.Now().Add(time.Hour))
+	}()
+
+	select {
+	case err := <-holdErr:
+		if err == nil || !strings.Contains(err.Error(), "settled-after-hold") {
+			test.Fatalf("expected settled-after-hold error after held sleep, got %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("performStep did not unblock after run entered held sleep")
+	}
+	cancelSleep()
+	<-sleepDone
+
+	clock.resume()
+	doneEnd := make(chan struct{})
+	showEnd := &_Show{
+		ctx:           test.Context(),
+		plannedScenes: []film.PlannedScene{{SceneIndex: 0}},
+		beats:         [][]film.Position{{{}}},
+	}
+	runEnd := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      showEnd,
+		cancel:    func() {},
+		done:      doneEnd,
+	}
+	generationEnd := situation.enter(runEnd)
+
+	endErr := make(chan error, 1)
+	go func() {
+		endErr <- session.performStep(test.Context(), `{click: "#go"}`)
+	}()
+
+	select {
+	case err := <-endErr:
+		test.Fatalf("performStep returned before run closed done: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	situation.finishRun(generationEnd, "run-failed-before-step")
+	close(doneEnd)
+
+	select {
+	case err := <-endErr:
+		if err == nil || !strings.Contains(err.Error(), "run-failed-before-step") {
+			test.Fatalf("expected run-failed-before-step error after done closed, got %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("performStep did not unblock after run closed done")
+	}
+	situation.close()
+}
+
+func TestSessionLiveRangeShootAndFilmPausePlayingRunWaitForStillnessAndResumeOnCancel(test *testing.T) {
+	makeTwoSceneShow := func(ctx context.Context) *_Show {
+		return &_Show{
+			ctx: ctx,
+			plannedScenes: []film.PlannedScene{
+				{
+					SceneIndex: 0,
+					ScenePlay: film.ScenePlay{
+						Scene:     script.Scene{Id: "intro"},
+						Stretches: []film.Stretch{{Length: time.Second, Steps: []film.StepPlay{{At: 0}}}},
+					},
+				},
+				{
+					SceneIndex: 1,
+					ScenePlay: film.ScenePlay{
+						Scene:     script.Scene{Id: "tail"},
+						Stretches: []film.Stretch{{Length: 0, Steps: []film.StepPlay{{At: 0}}}},
+					},
+				},
+			},
+			beats: [][]film.Position{{{}}, {{}}},
+		}
+	}
+
+	verifyLiveRange := func(name string, call func(session *_Session, ctx context.Context) error) {
+		test.Run(name, func(subtest *testing.T) {
+			situation := newSituation()
+			clock := newPausedClock()
+			clock.resume()
+			show := makeTwoSceneShow(subtest.Context())
+			doneFirst := make(chan struct{})
+			runCancelled := false
+			runFirst := &_Run{
+				situation: situation,
+				clock:     clock,
+				show:      show,
+				at:        show.clamp(Position{Scene: 0}),
+				cancel:    func() { runCancelled = true; close(doneFirst) },
+				done:      doneFirst,
+			}
+			situation.enter(runFirst)
+			session := &_Session{
+				opening: Opening{
+					Provide: func(ctx context.Context, _ script.Script) context.Context { return ctx },
+				},
+				root:      subtest.Context(),
+				stage:     &stage.Stage{},
+				clock:     clock,
+				situation: situation,
+			}
+
+			waitCtx, cancelWait := context.WithCancel(subtest.Context())
+			cancelledErr := make(chan error, 1)
+			go func() {
+				cancelledErr <- call(session, waitCtx)
+			}()
+
+			select {
+			case err := <-cancelledErr:
+				subtest.Fatalf("%s returned while playing run had held == 0: %v", name, err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			if !clock.paused() {
+				subtest.Fatalf("expected %s to pause playing clock while awaiting stillness", name)
+			}
+			if runCancelled {
+				subtest.Fatalf("%s cancelled active run before stillness", name)
+			}
+
+			cancelWait()
+			select {
+			case err := <-cancelledErr:
+				if !errors.Is(err, context.Canceled) {
+					subtest.Fatalf("%s expected context.Canceled, got %v", name, err)
+				}
+			case <-time.After(time.Second):
+				subtest.Fatalf("%s did not exit on context cancel", name)
+			}
+			if clock.paused() {
+				subtest.Fatalf("expected cancelled %s to resume playing clock", name)
+			}
+			if runCancelled {
+				subtest.Fatalf("cancelled %s killed active run", name)
+			}
+
+			doneHold := make(chan struct{})
+			runHold := &_Run{
+				situation: situation,
+				clock:     clock,
+				show:      show,
+				at:        show.clamp(Position{Scene: 0}),
+				cancel:    func() { close(doneHold) },
+				done:      doneHold,
+			}
+			generationHold := situation.enter(runHold)
+
+			holdErr := make(chan error, 1)
+			go func() {
+				holdErr <- call(session, subtest.Context())
+			}()
+
+			select {
+			case err := <-holdErr:
+				subtest.Fatalf("%s returned before held sleep: %v", name, err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			if !clock.paused() {
+				subtest.Fatalf("expected %s to pause clock before held sleep", name)
+			}
+
+			movedToTail := show.clamp(Position{Scene: 1})
+			situation.updateRun(generationHold, _RunUpdate{at: &movedToTail})
+			sleepCtx, cancelSleep := context.WithCancel(subtest.Context())
+			sleepDone := make(chan struct{})
+			go func() {
+				defer close(sleepDone)
+				_ = clock.SleepUntil(sleepCtx, clock.Now().Add(time.Hour))
+			}()
+
+			select {
+			case err := <-holdErr:
+				if err == nil || !strings.Contains(err.Error(), "empty or reversed") {
+					subtest.Fatalf("%s expected empty or reversed error from refreshed tail position, got %v", name, err)
+				}
+			case <-time.After(time.Second):
+				subtest.Fatalf("%s did not unblock after run entered held sleep", name)
+			}
+			if clock.paused() {
+				subtest.Fatalf("expected %s to resume playing clock when live range planning failed", name)
+			}
+			cancelSleep()
+			<-sleepDone
+
+			doneEnd := make(chan struct{})
+			runEnd := &_Run{
+				situation: situation,
+				clock:     clock,
+				show:      show,
+				at:        show.clamp(Position{Scene: 1}),
+				cancel:    func() {},
+				done:      doneEnd,
+			}
+			situation.enter(runEnd)
+
+			endErr := make(chan error, 1)
+			go func() {
+				endErr <- call(session, subtest.Context())
+			}()
+
+			select {
+			case err := <-endErr:
+				subtest.Fatalf("%s returned before run closed done: %v", name, err)
+			case <-time.After(30 * time.Millisecond):
+			}
+			close(doneEnd)
+
+			select {
+			case err := <-endErr:
+				if err == nil || !strings.Contains(err.Error(), "empty or reversed") {
+					subtest.Fatalf("%s expected empty or reversed error after done closed, got %v", name, err)
+				}
+			case <-time.After(time.Second):
+				subtest.Fatalf("%s did not unblock after run closed done", name)
+			}
+			if clock.paused() {
+				subtest.Fatalf("expected %s to resume playing clock after plan failure on done path", name)
+			}
+			situation.close()
+		})
+	}
+
+	verifyLiveRange("shoot", func(session *_Session, ctx context.Context) error {
+		_, err := session.shoot(ctx, ShotRequest{Only: "here..end"})
+		return err
+	})
+	verifyLiveRange("filmRange", func(session *_Session, ctx context.Context) error {
+		_, err := session.filmRange(ctx, FilmRequest{Only: "here..end"})
+		return err
+	})
+
+	situation := newSituation()
+	clock := newPausedClock()
+	clock.resume()
+	show := makeTwoSceneShow(test.Context())
+	doneGuard := make(chan struct{})
+	runGuard := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      show,
+		at:        show.clamp(Position{Scene: 0}),
+		cancel:    func() { close(doneGuard) },
+		done:      doneGuard,
+	}
+	situation.enter(runGuard)
+	session := &_Session{
+		root:      test.Context(),
+		clock:     clock,
+		situation: situation,
+	}
+	if _, err := session.shoot(test.Context(), ShotRequest{Only: "here..end", Every: "1ms"}); err == nil {
+		test.Fatal("expected invalid Every to be rejected upfront")
+	}
+	if clock.paused() {
+		test.Fatal("invalid Every on live shoot paused the playing clock")
+	}
+	if _, err := session.filmRange(test.Context(), FilmRequest{Only: "here..end", Density: 2}); err == nil {
+		test.Fatal("expected Density override on live filmRange to be rejected upfront")
+	}
+	if clock.paused() {
+		test.Fatal("rejected Density override on live filmRange paused the playing clock")
+	}
+	situation.close()
 }
