@@ -22,6 +22,7 @@ type _FrameClock struct {
 	frames        int
 	stepped       chan struct{}
 	waiters       int
+	active        int
 	waiterArrived chan struct{}
 }
 
@@ -30,7 +31,26 @@ func newFrameClock(frameRate film.FrameRate) *_FrameClock {
 		frameRate:     frameRate,
 		started:       time.Now(),
 		stepped:       make(chan struct{}),
+		active:        1,
 		waiterArrived: make(chan struct{}, 1),
+	}
+}
+
+func (clock *_FrameClock) AdjustActive(delta int) {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	if clock.active <= 0 {
+		clock.active = 1
+	}
+	clock.active += delta
+	if clock.active < 1 {
+		clock.active = 1
+	}
+	if clock.waiters >= clock.active {
+		select {
+		case clock.waiterArrived <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -57,9 +77,11 @@ func (clock *_FrameClock) SleepUntil(ctx context.Context, at time.Time) error {
 			return err
 		}
 		clock.waiters++
-		select {
-		case clock.waiterArrived <- struct{}{}:
-		default:
+		if clock.waiters >= max(clock.active, 1) {
+			select {
+			case clock.waiterArrived <- struct{}{}:
+			default:
+			}
 		}
 		clock.lock.Unlock()
 		select {
@@ -81,7 +103,7 @@ func (clock *_FrameClock) waitForSleeper(cut <-chan struct{}) bool {
 			return false
 		}
 		clock.lock.Lock()
-		if clock.waiters > 0 {
+		if clock.waiters >= max(clock.active, 1) {
 			clock.lock.Unlock()
 			return true
 		}

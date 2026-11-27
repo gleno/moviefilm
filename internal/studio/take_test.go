@@ -691,3 +691,335 @@ func TestFilmAndShotOnlyUpdatePositionBeatForPartialOpenEndedAndChainedLiveTakes
 		test.Fatalf("failed multi-scene Film left unexpected state: position=%+v status=%q", failedState.Position, failedState.Status)
 	}
 }
+
+func TestFilmDensityOverrideRestoresLiveStageAtReachedPosition(test *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "text/html")
+		io.WriteString(response, clickPage)
+	}))
+	test.Cleanup(app.Close)
+	work := test.TempDir()
+	path := filepath.Join(work, "script.jaml")
+	writeStudioFile(test, filepath.Join(work, "mfs", "swatch.tsx"), fmt.Sprintf(swatchTemplate, "#ff0000"))
+	validScript := strings.Replace(
+		fmt.Sprintf(studioScript, app.URL),
+		"    - id: mid_card\n      layers:\n        - name: card\n          template: swatch\n        - keep: app\n",
+		"    - id: mid_card\n      layers:\n        - keep: app\n        - name: card\n          template: swatch\n",
+		1,
+	)
+	writeStudioFile(test, path, validScript)
+
+	ctx, cancel := context.WithTimeout(test.Context(), 2*time.Minute)
+	test.Cleanup(cancel)
+	studio, err := Open(ctx, Opening{ScriptPath: path, Provide: func(ctx context.Context, loaded script.Script) context.Context {
+		return ioc.WithProvided(ctx, loaded,
+			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
+			ioc.As[sound.Synthesizer](sound.Silent{}),
+			ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()),
+		)
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { studio.Close() })
+	if problem := studio.State().Problem; problem != "" {
+		test.Fatal(problem)
+	}
+	opened := _Opened{studio: studio, path: path, dir: work}
+	opened.awaitStillness(ctx)
+
+	countDone := func() int {
+		test.Helper()
+		answer, inspectErr := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#done').length`})
+		if inspectErr != nil {
+			test.Fatal(inspectErr)
+		}
+		count, parseErr := strconv.Atoi(fmt.Sprint(answer.(map[string]any)["result"]))
+		if parseErr != nil {
+			test.Fatal(parseErr)
+		}
+		return count
+	}
+
+	if _, err := opened.studio.Film(test.Context(), FilmRequest{Only: "intro..after_click", Density: 2}); err != nil {
+		test.Fatal(err)
+	}
+	state := opened.studio.State()
+	if state.Position.Scene != 1 || state.Position.Beat != 1 {
+		test.Fatalf("Film(intro..after_click, Density: 2) left position %+v, expected scene 1 beat 1", state.Position)
+	}
+
+	shotHere, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	decoded, err := jpeg.Decode(bytes.NewReader(shotHere.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if decoded.Bounds().Dx() != 640 || decoded.Bounds().Dy() != 360 {
+		test.Fatalf("Shot(At: here) after density override was %dx%d, want 640x360", decoded.Bounds().Dx(), decoded.Bounds().Dy())
+	}
+	if len(shotHere.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after density override had empty Layers report")
+	}
+	if seen := colorAt(test, shotHere.Jpeg, 500, 100); !isGreen(seen) {
+		test.Fatalf("Shot(At: here) after density override saw %v, expected green clicked app background", seen)
+	}
+
+	doneBeforeChain := countDone()
+	if doneBeforeChain < 1 {
+		test.Fatalf("expected #done count >= 1 after density-overridden intro..after_click, got %d", doneBeforeChain)
+	}
+
+	chained, err := opened.studio.Film(test.Context(), FilmRequest{Only: "here..end"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(chained.Scenes) == 0 || chained.Scenes[0] != 1 {
+		test.Fatalf("chained Film(Only: here..end) filmed scenes %v, expected to start at scene 1", chained.Scenes)
+	}
+	if doneAfterChain := countDone(); doneAfterChain != doneBeforeChain {
+		test.Fatalf("chained Film(Only: here..end) re-clicked #go: #done went from %d to %d", doneBeforeChain, doneAfterChain)
+	}
+
+	if _, err := opened.studio.Film(test.Context(), FilmRequest{Only: "intro", Density: 2}); err != nil {
+		test.Fatal(err)
+	}
+	introShot, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	introDecoded, err := jpeg.Decode(bytes.NewReader(introShot.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if introDecoded.Bounds().Dx() != 640 || introDecoded.Bounds().Dy() != 360 {
+		test.Fatalf("Shot(At: here) after intro density override was %dx%d, want 640x360", introDecoded.Bounds().Dx(), introDecoded.Bounds().Dy())
+	}
+	if len(introShot.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after intro density override had empty Layers report")
+	}
+	if seen := colorAt(test, introShot.Jpeg, 320, 180); !isBlue(seen) {
+		test.Fatalf("Shot(At: here) after intro density override saw %v, expected blue swatch", seen)
+	}
+	if err := opened.studio.PerformStep(test.Context(), `{layer: {name: card, state: red}}`); err != nil {
+		test.Fatalf("PerformStep on card layer after intro density override failed: %v", err)
+	}
+	if seen := opened.shotColor(test, ShotRequest{At: "here"}); !isRed(seen) {
+		test.Fatalf("expected red swatch after PerformStep, saw %v", seen)
+	}
+}
+
+func TestEditingScriptSizeOrDensityReloadsAndRestoresVisibleStage(test *testing.T) {
+	opened := openStudio(test)
+
+	if err := opened.studio.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+
+	written, err := os.ReadFile(opened.path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	resized := strings.Replace(string(written), "size: {width: 640, height: 360}", "size: {width: 800, height: 450}", 1)
+	if resized == string(written) {
+		test.Fatal("failed to update moviefilm.size in test script")
+	}
+	writeStudioFile(test, opened.path, resized)
+	opened.studio.Settle(test.Context())
+
+	state := opened.studio.State()
+	if state.Problem != "" {
+		test.Fatalf("reload after size edit failed: %s", state.Problem)
+	}
+	if state.Size != (script.Size{Width: 800, Height: 450}) {
+		test.Fatalf("state.Size after size edit = %+v, want 800x450", state.Size)
+	}
+
+	resizedShot, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	resizedImage, err := jpeg.Decode(bytes.NewReader(resizedShot.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if resizedImage.Bounds().Dx() != 800 || resizedImage.Bounds().Dy() != 450 {
+		test.Fatalf("Shot(At: here) after size edit was %dx%d, want 800x450", resizedImage.Bounds().Dx(), resizedImage.Bounds().Dy())
+	}
+	if len(resizedShot.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after size edit had empty Layers report")
+	}
+	goAnswer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#go').length`})
+	if err != nil {
+		test.Fatalf("inspecting #go after size edit failed: %v", err)
+	}
+	if count, parseErr := strconv.Atoi(fmt.Sprint(goAnswer.(map[string]any)["result"])); parseErr != nil || count != 1 {
+		test.Fatalf("expected #go count 1 after size edit, got %+v (%v)", goAnswer, parseErr)
+	}
+	if err := opened.studio.PerformStep(test.Context(), `{click: "#go"}`); err != nil {
+		test.Fatalf("PerformStep click after size edit failed: %v", err)
+	}
+	doneAnswer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#done').length`})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if count, parseErr := strconv.Atoi(fmt.Sprint(doneAnswer.(map[string]any)["result"])); parseErr != nil || count < 1 {
+		test.Fatalf("expected #done after PerformStep click, got %+v (%v)", doneAnswer, parseErr)
+	}
+
+	withDensity := strings.Replace(resized, "size: {width: 800, height: 450}\n  fps: 30", "size: {width: 800, height: 450}\n  density: 2\n  fps: 30", 1)
+	if withDensity == resized {
+		test.Fatal("failed to insert moviefilm.density in test script")
+	}
+	writeStudioFile(test, opened.path, withDensity)
+	opened.studio.Settle(test.Context())
+
+	state = opened.studio.State()
+	if state.Problem != "" {
+		test.Fatalf("reload after density edit failed: %s", state.Problem)
+	}
+
+	denseShot, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	denseImage, err := jpeg.Decode(bytes.NewReader(denseShot.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if denseImage.Bounds().Dx() != 1600 || denseImage.Bounds().Dy() != 900 {
+		test.Fatalf("Shot(At: here) after density=2 edit was %dx%d, want 1600x900", denseImage.Bounds().Dx(), denseImage.Bounds().Dy())
+	}
+	if len(denseShot.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after density=2 edit had empty Layers report")
+	}
+	goAfterDensity, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#go').length`})
+	if err != nil {
+		test.Fatalf("inspecting #go after density edit failed: %v", err)
+	}
+	if count, parseErr := strconv.Atoi(fmt.Sprint(goAfterDensity.(map[string]any)["result"])); parseErr != nil || count != 1 {
+		test.Fatalf("expected #go count 1 after density edit, got %+v (%v)", goAfterDensity, parseErr)
+	}
+}
+
+func TestGotoPausedAndPerformStepWaitForAllParallelBranchesBeforeSettling(test *testing.T) {
+	delayedPage := `<!doctype html><meta charset="utf-8"><style>body { margin: 0; background: #ffff00 } #go { position: absolute; left: 200px; top: 200px; width: 100px; height: 40px } #after { position: absolute; left: 200px; top: 260px; width: 100px; height: 40px }</style>
+<button id="go">go</button><script>
+document.getElementById("go").addEventListener("click", () => {
+  setTimeout(() => {
+    document.body.insertAdjacentHTML("beforeend", '<div id="done">done<button id="after">after</button></div>');
+    document.getElementById("after").addEventListener("click", () => {
+      document.body.insertAdjacentHTML("beforeend", '<div id="clicked-after">ok</div>');
+    });
+  }, 150);
+});
+</script>`
+
+	app := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		response.Header().Set("Content-Type", "text/html")
+		io.WriteString(response, delayedPage)
+	}))
+	test.Cleanup(app.Close)
+
+	work := test.TempDir()
+	path := filepath.Join(work, "script.jaml")
+	writeStudioFile(test, filepath.Join(work, "mfs", "swatch.tsx"), fmt.Sprintf(swatchTemplate, "#ff0000"))
+	scriptBody := fmt.Sprintf(`
+config:
+  app: %s
+
+voices:
+  mascot: {provider: silent, model: none, id: none, default: true}
+
+templates:
+  swatch:
+    jsx: mfs/swatch.tsx
+    states: [red, blue]
+
+moviefilm:
+  size: {width: 640, height: 360}
+  fps: 30
+  captions: {burn: false, file: false}
+  scenes:
+    - id: intro
+      layers:
+        - name: card
+          template: swatch
+      steps:
+        - say: "Intro."
+    - id: parallel_scene
+      layers:
+        - name: app
+          browser:
+            url: ${config.app + "/delayed"}
+            ready: "#go"
+      steps:
+        - parallel:
+            - wait: 500ms
+            - steps:
+                - click: "#go"
+                - wait: {ready: "#done"}
+        - say: "After parallel."
+`, app.URL)
+	writeStudioFile(test, path, scriptBody)
+
+	ctx, cancel := context.WithTimeout(test.Context(), 2*time.Minute)
+	test.Cleanup(cancel)
+	studio, err := Open(ctx, Opening{ScriptPath: path, Provide: func(ctx context.Context, loaded script.Script) context.Context {
+		return ioc.WithProvided(ctx, loaded,
+			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
+			ioc.As[sound.Synthesizer](sound.Silent{}),
+			ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()),
+		)
+	}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { studio.Close() })
+	if problem := studio.State().Problem; problem != "" {
+		test.Fatal(problem)
+	}
+	opened := _Opened{studio: studio, path: path, dir: work}
+	opened.awaitStillness(ctx)
+
+	countSelector := func(selector string) int {
+		test.Helper()
+		answer, inspectErr := opened.studio.Inspect(test.Context(), Question{
+			Side:       stage.InApp,
+			Expression: fmt.Sprintf(`document.querySelectorAll(%q).length`, selector),
+		})
+		if inspectErr != nil {
+			test.Fatal(inspectErr)
+		}
+		count, parseErr := strconv.Atoi(fmt.Sprint(answer.(map[string]any)["result"]))
+		if parseErr != nil {
+			test.Fatal(parseErr)
+		}
+		return count
+	}
+
+	if err := opened.studio.Goto(test.Context(), "parallel_scene", false); err != nil {
+		test.Fatal(err)
+	}
+	if doneCount := countSelector("#done"); doneCount != 1 {
+		test.Fatalf("Goto(parallel_scene, false) settled before parallel click+ready branch completed: #done count = %d, want 1", doneCount)
+	}
+
+	if err := opened.studio.Goto(test.Context(), "intro", false); err != nil {
+		test.Fatal(err)
+	}
+	if err := opened.studio.Goto(test.Context(), "parallel_scene", true); err != nil {
+		test.Fatal(err)
+	}
+	if err := opened.studio.PerformStep(test.Context(), `{click: "#after"}`); err != nil {
+		test.Fatalf("PerformStep after playing Goto(parallel_scene, true) failed: %v", err)
+	}
+	if doneCount := countSelector("#done"); doneCount != 1 {
+		test.Fatalf("PerformStep settled before parallel branch completed: #done count = %d, want 1", doneCount)
+	}
+	if clickedAfter := countSelector("#clicked-after"); clickedAfter != 1 {
+		test.Fatalf("PerformStep click on #after did not fire: #clicked-after count = %d, want 1", clickedAfter)
+	}
+}

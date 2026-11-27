@@ -672,3 +672,98 @@ func TestRunConcurrentBranchesTracksActiveDeltaOnClock(test *testing.T) {
 		test.Errorf("net AdjustActive delta = %d, want 0", netDelta)
 	}
 }
+
+func TestNilPictureCameraWaitsForAllActiveParallelBranchesBeforeStepping(test *testing.T) {
+	var stepCalls atomic.Int32
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		if expression == stepHeldPageClock {
+			stepCalls.Add(1)
+		}
+		return nil, nil
+	}}
+	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
+	clock := newFrameClock(30)
+	limit := 40 * time.Millisecond
+	camera, err := stage.startFilming(clock, nil, nil, true, &limit, func(error) {})
+	if err != nil {
+		test.Fatal(err)
+	}
+	defer camera.end()
+
+	mountStarted := make(chan struct{})
+	releaseMount := make(chan struct{})
+	var releaseOnce sync.Once
+	finishMount := func() { releaseOnce.Do(func() { close(releaseMount) }) }
+	test.Cleanup(finishMount)
+
+	performance := &_Performance{
+		hands: _Hands{ctx: test.Context(), clock: clock},
+		tell:  func(film.Moment) error { return nil },
+	}
+	runners := []func(child *_Performance) error{
+		func(child *_Performance) error {
+			close(mountStarted)
+			<-releaseMount
+			return nil
+		},
+		func(child *_Performance) error {
+			return child.hands.clock.SleepUntil(child.hands.ctx, child.hands.clock.Now().Add(limit))
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- performance.runConcurrentBranches(runners)
+	}()
+
+	select {
+	case <-mountStarted:
+	case <-time.After(2 * time.Second):
+		test.Fatal("branch 0 did not start")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		clock.lock.Lock()
+		waiters := clock.waiters
+		active := clock.active
+		clock.lock.Unlock()
+		if waiters == 1 && active == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			test.Fatalf("expected waiters=1 active=2 while branch 0 mounts, got waiters=%d active=%d", waiters, active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	time.Sleep(40 * time.Millisecond)
+	if calls := stepCalls.Load(); calls != 0 {
+		test.Fatalf("nil-picture camera stepped page clocks %d times while sibling parallel branch was still in flight", calls)
+	}
+	if length := clock.length(); length != 0 {
+		test.Fatalf("nil-picture camera advanced clock to %s while sibling parallel branch was still in flight", length)
+	}
+
+	finishMount()
+
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			test.Fatalf("runConcurrentBranches failed: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("runConcurrentBranches did not finish after releasing branch 0")
+	}
+
+	length, err := camera.stopFilming()
+	if err != nil {
+		test.Fatal(err)
+	}
+	if length < limit {
+		test.Errorf("clock stopped at %s, want >= %s", length, limit)
+	}
+	if calls := stepCalls.Load(); calls == 0 {
+		test.Errorf("expected nil-picture camera to step page clocks once sibling branch completed")
+	}
+}

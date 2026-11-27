@@ -145,7 +145,7 @@ func (session *_Session) reload() {
 		session.showRoot, session.cancelShows = context.WithCancelCause(session.root)
 	}
 	sources := _Sources{paths: session.sources.paths, fingerprint: fingerprintOf(session.sources.paths)}
-	show, err := session.rehearse(&sources)
+	show, stageReset, err := session.rehearse(&sources)
 	session.sources = sources
 	place := session.situation.place()
 	if err != nil {
@@ -158,15 +158,21 @@ func (session *_Session) reload() {
 		session.perform(show, film.ResolvedPoint{SceneIndex: clamped.Scene})
 		return
 	}
+	if stageReset {
+		if err := session.restoreStageTo(show.ctx, show, clamped.Scene, show.positionAt(clamped)); err != nil {
+			session.situation.enter(_Broken{_Place: _Place{show: show, at: clamped}, problem: err.Error()})
+			return
+		}
+	}
 	session.situation.enter(_Showing{_Place: _Place{show: show, at: clamped}})
 }
 
-func (session *_Session) rehearse(sources *_Sources) (*_Show, error) {
+func (session *_Session) rehearse(sources *_Sources) (*_Show, bool, error) {
 	path := session.opening.ScriptPath
 	session.announce("reading the script")
 	loaded, err := script.Load(session.root, path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	templateFiles := []string{path}
 	for _, name := range slices.Sorted(maps.Keys(loaded.Templates)) {
@@ -179,29 +185,60 @@ func (session *_Session) rehearse(sources *_Sources) (*_Show, error) {
 	session.announce("making the voices and the sounds")
 	plannedScenes, err := film.Plan(show.ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	show.rehearse(plannedScenes)
 
 	if err := session.setUpOnce(show.ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	session.announce("building the templates")
+	stageReset := !session.loadedOnce || (session.stage != nil && session.stage.NeedsLoad(loaded))
 	var loadedSources []string
-	if session.loadedOnce {
-		loadedSources, err = session.stage.ReloadTemplates(show.ctx)
-	} else {
+	if stageReset {
 		loadedSources, err = session.stage.Load(show.ctx)
+	} else {
+		loadedSources, err = session.stage.ReloadTemplates(show.ctx)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	session.stageDensity = loaded.Moviefilm.PixelDensity()
 	if err := session.watchStage(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	sources.watch(append([]string{path}, loadedSources...))
-	return show, nil
+	return show, stageReset, nil
+}
+
+func (session *_Session) restoreStageTo(ctx context.Context, show *_Show, sceneIndex int, position film.Position) error {
+	if show == nil || session.stage == nil || sceneIndex < 0 || sceneIndex >= len(show.plannedScenes) {
+		return nil
+	}
+	performCtx := ioc.WithOverride(ctx, show.loaded, ioc.As[film.PlayClock](film.WallClock{}))
+	for _, hurryScene := range film.BuildHurryScenes(show.loaded, sceneIndex) {
+		if err := session.stage.HurryScene(performCtx, hurryScene); err != nil {
+			return fault.Wrapf(err, "moviefilm.scenes[%d]", hurryScene.SceneIndex)
+		}
+	}
+	zero := time.Duration(0)
+	stopPosition := position
+	scenePlay := show.plannedScenes[sceneIndex].ScenePlay
+	scenePlay.From = position
+	scenePlay.FromOffset = 0
+	scenePlay.FromLive = false
+	scenePlay.To = &stopPosition
+	scenePlay.ToOffset = &zero
+	scenePlay.IncludeAtStop = false
+	overlays, kept := film.FoldStateBefore(show.loaded, sceneIndex)
+	scenePlay.Overlays = overlays
+	scenePlay.KeptLayers = kept
+	for _, err := range session.stage.Perform(performCtx, scenePlay) {
+		if err != nil {
+			return fault.Wrapf(err, "moviefilm.scenes[%d]", sceneIndex)
+		}
+	}
+	return nil
 }
 
 func (session *_Session) announce(note string) {
@@ -650,6 +687,7 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 	firstScene := first.SceneIndex
 	filmingPlace := _Place{show: show, at: show.clamp(Position{Scene: firstScene, Beat: show.nearestBeat(firstScene, first.ScenePlay.From)})}
 	reachedPlace := filmingPlace
+	reachedPosition := first.ScenePlay.From
 	session.situation.enter(_Filming{_Place: filmingPlace})
 	defer func() {
 		session.situation.enter(_Showing{_Place: reachedPlace})
@@ -670,6 +708,9 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 				restoreErr = loadErr
 			} else {
 				session.stageDensity = show.loaded.Moviefilm.PixelDensity()
+				if show.ctx.Err() == nil {
+					restoreErr = session.restoreStageTo(show.ctx, show, reachedPlace.at.Scene, reachedPosition)
+				}
 			}
 		}
 		watchErr := session.watchStage()
@@ -715,6 +756,11 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 			return Filmed{}, filmErr
 		}
 		reachedPlace = endPlaceOf(show, plannedScene)
+		if plannedScene.ScenePlay.To != nil {
+			reachedPosition = *plannedScene.ScenePlay.To
+		} else {
+			reachedPosition = plannedScene.ScenePlay.End()
+		}
 		filmedScenes = append(filmedScenes, filmedScene)
 		if canonical {
 			session.filmedScenes[plannedScene.SceneIndex] = filmedScene

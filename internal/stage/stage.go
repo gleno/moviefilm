@@ -144,10 +144,14 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	return bundle.sources, stage.takePageError()
 }
 
+func (stage *Stage) NeedsLoad(loaded script.Script) bool {
+	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
+	return !stage.loaded || stage.Density() != loaded.Moviefilm.PixelDensity() || stage.size != loaded.Moviefilm.Size || stage.site != site
+}
+
 func (stage *Stage) ReloadTemplates(ctx context.Context) ([]string, error) {
 	loaded := ioc.GetProvided[script.Script](ctx)
-	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
-	if !stage.loaded || stage.Density() != loaded.Moviefilm.PixelDensity() || stage.size != loaded.Moviefilm.Size || stage.site != site {
+	if stage.NeedsLoad(loaded) {
 		return stage.Load(ctx)
 	}
 	bundle, err := bundleTemplates(ctx, loaded)
