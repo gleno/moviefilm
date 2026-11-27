@@ -3,6 +3,7 @@ package stage
 import (
 	"context"
 	"encoding/base64"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -110,7 +111,7 @@ func TestEndingACameraTwiceTellsTheSameLength(test *testing.T) {
 	opened := openSteadyStage(test)
 	clock := newFrameClock(steadyFramesPerSecond)
 	recorded := &_RecordedPicture{}
-	camera, err := opened.stage.startFilming(clock, recorded, nil, false, func(error) {})
+	camera, err := opened.stage.startFilming(clock, recorded, nil, false, nil, func(error) {})
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -187,10 +188,12 @@ func TestCutPageClockStepReportsStoppedWithoutEvaluatingFrames(test *testing.T) 
 	}
 }
 
-func TestCutPageClockStepMidFlightReportsStopped(test *testing.T) {
+func TestCutPageClockStepMidFlightWaitsForMainFrameBeforeReportingStopped(test *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
-	test.Cleanup(func() { close(release) })
+	var releaseOnce sync.Once
+	releaseStep := func() { releaseOnce.Do(func() { close(release) }) }
+	test.Cleanup(releaseStep)
 	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
 		close(started)
 		<-release
@@ -214,11 +217,77 @@ func TestCutPageClockStepMidFlightReportsStopped(test *testing.T) {
 
 	select {
 	case answer := <-answered:
+		test.Fatalf("stepPageClocks returned before in-flight main frame evaluation completed: stopped=%v err=%v", answer.stopped, answer.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseStep()
+
+	select {
+	case answer := <-answered:
 		if answer.err != nil || !answer.stopped {
 			test.Errorf("mid-flight cut returned stopped=%v err=%v", answer.stopped, answer.err)
 		}
 	case <-time.After(2 * time.Second):
-		test.Fatal("stepPageClocks did not stop when cut mid-flight")
+		test.Fatal("stepPageClocks did not stop after in-flight evaluation finished")
+	}
+}
+
+func TestCameraStopFilmingWaitsForInFlightStepHeldEvaluation(test *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseStep := func() { releaseOnce.Do(func() { close(release) }) }
+	test.Cleanup(releaseStep)
+
+	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
+		if expression == stepHeldPageClock {
+			close(started)
+			<-release
+		}
+		return nil, nil
+	}}
+	stage := &Stage{page: &_StubPage{main: main, frames: []playwright.Frame{main}}}
+	clock := newFrameClock(50)
+	camera, err := stage.startFilming(clock, nil, nil, true, nil, func(error) {})
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		test.Fatal("camera never dispatched stepHeldPageClock")
+	}
+
+	type _StopAnswer struct {
+		length time.Duration
+		err    error
+	}
+	stopped := make(chan _StopAnswer, 1)
+	go func() {
+		length, stopErr := camera.stopFilming()
+		stopped <- _StopAnswer{length: length, err: stopErr}
+	}()
+
+	select {
+	case answer := <-stopped:
+		test.Fatalf("stopFilming returned while stepHeldPageClock was still in flight: length=%s err=%v", answer.length, answer.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseStep()
+
+	select {
+	case answer := <-stopped:
+		if answer.err != nil {
+			test.Fatalf("stopFilming failed: %v", answer.err)
+		}
+		if answer.length != 0 {
+			test.Errorf("stopFilming reported length %s, want 0s", answer.length)
+		}
+	case <-time.After(2 * time.Second):
+		test.Fatal("stopFilming did not return after stepHeldPageClock completed")
 	}
 }
 
@@ -226,7 +295,9 @@ func TestCameraCutMidStepDoesNotAdvanceClockBeyondCapturedFrames(test *testing.T
 	var stepCalls atomic.Int32
 	midStep := make(chan struct{})
 	release := make(chan struct{})
-	test.Cleanup(func() { close(release) })
+	var releaseOnce sync.Once
+	releaseStep := func() { releaseOnce.Do(func() { close(release) }) }
+	test.Cleanup(releaseStep)
 
 	main := &_StubFrame{evaluate: func(expression string, arguments ...any) (any, error) {
 		if expression == stepHeldPageClock && stepCalls.Add(1) == 2 {
@@ -241,7 +312,7 @@ func TestCameraCutMidStepDoesNotAdvanceClockBeyondCapturedFrames(test *testing.T
 	}
 	clock := newFrameClock(50)
 	recorded := &_RecordedPicture{}
-	camera, err := stage.startFilming(clock, recorded, nil, true, func(error) {})
+	camera, err := stage.startFilming(clock, recorded, nil, true, nil, func(error) {})
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -252,9 +323,33 @@ func TestCameraCutMidStepDoesNotAdvanceClockBeyondCapturedFrames(test *testing.T
 		test.Fatal("the camera never entered the second clock step")
 	}
 
-	length, err := camera.end()
-	if err != nil {
-		test.Fatalf("camera.end failed: %v", err)
+	type _EndAnswer struct {
+		length time.Duration
+		err    error
+	}
+	ended := make(chan _EndAnswer, 1)
+	go func() {
+		length, endErr := camera.end()
+		ended <- _EndAnswer{length: length, err: endErr}
+	}()
+
+	select {
+	case answer := <-ended:
+		test.Fatalf("camera.end returned before in-flight step completed: length=%s err=%v", answer.length, answer.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseStep()
+
+	var length time.Duration
+	select {
+	case answer := <-ended:
+		if answer.err != nil {
+			test.Fatalf("camera.end failed: %v", answer.err)
+		}
+		length = answer.length
+	case <-time.After(2 * time.Second):
+		test.Fatal("camera.end did not return after in-flight step completed")
 	}
 
 	expectedLength := film.FrameRate(50).LengthOf(1)

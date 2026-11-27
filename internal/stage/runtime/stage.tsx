@@ -349,6 +349,38 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     flushSync(() => record.root.render(wrapped));
   }
 
+  function flushEffects(): Promise<void> {
+    return new Promise((resolve) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => resolve();
+      channel.port2.postMessage(null);
+    });
+  }
+
+  function stageClock() {
+    return (window as unknown as { moviefilmClock?: { isHeld?: () => boolean; takeOverAnimations?: () => void } }).moviefilmClock;
+  }
+
+  function takeOverStageAnimations() {
+    stageClock()?.takeOverAnimations?.();
+  }
+
+  function settleRender(container: HTMLElement): Promise<void> {
+    if (!stageClock()?.isHeld?.()) {
+      return afterPaint();
+    }
+    takeOverStageAnimations();
+    return flushEffects()
+      .then(() => {
+        takeOverStageAnimations();
+        const images = Array.from(container.querySelectorAll("img"));
+        return Promise.all(images.map((image) => image.decode().catch(() => {})));
+      })
+      .then(() => {
+        takeOverStageAnimations();
+      });
+  }
+
   function mountLayer(name: string, template: string, shown: Shown, box: Box | null | undefined, zIndex: number): Promise<void> {
     const resolvedBox = box ?? null;
     const existing = layers.get(name);
@@ -362,7 +394,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
       placeElement(existing.element, resolvedBox);
       existing.element.hidden = false;
       renderRecord(existing);
-      return afterPaint();
+      return settleRender(existing.element);
     }
     unmountLayer(name);
     const component = findComponent(template, templateModules);
@@ -390,7 +422,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     };
     layers.set(name, record);
     renderRecord(record);
-    return afterPaint();
+    return settleRender(element);
   }
 
   function updateLayer(name: string, shown: Shown, box: Box | null | undefined, zIndex?: number): Promise<void> {
@@ -408,7 +440,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     record.visible = true;
     record.element.hidden = false;
     renderRecord(record);
-    return afterPaint();
+    return settleRender(record.element);
   }
 
   function hideLayer(name: string) {
@@ -488,19 +520,6 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     });
   }
 
-  function flushEffects(): Promise<void> {
-    return new Promise((resolve) => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => resolve();
-      channel.port2.postMessage(null);
-    });
-  }
-
-  function takeOverCurtainAnimations() {
-    const clock = (window as unknown as { moviefilmClock?: { takeOverAnimations?: () => void } }).moviefilmClock;
-    clock?.takeOverAnimations?.();
-  }
-
   function drawCurtain(picture: string, spec: TransitionSpec): Promise<void> {
     dropCurtain();
     if (!picture || !spec || spec.kind === "cut") return Promise.resolve();
@@ -542,15 +561,15 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
         duration: spec.duration,
       };
       flushSync(() => curtainRoot!.render(createElement(component, shown)));
-      takeOverCurtainAnimations();
+      takeOverStageAnimations();
       return flushEffects()
         .then(() => {
-          takeOverCurtainAnimations();
+          takeOverStageAnimations();
           const images = Array.from(curtainLayer.querySelectorAll("img"));
           return Promise.all(images.map((image) => image.decode().catch(() => {})));
         })
         .then(() => {
-          takeOverCurtainAnimations();
+          takeOverStageAnimations();
         })
         .catch((err) => {
           dropCurtain();
@@ -657,7 +676,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     }
     const effectiveCaptionBox = captionBox ?? lastCaptionBox;
 
-    const visibleStack: Array<{ name: string; zIndex: number; box: Box; opaque: boolean }> = [];
+    const visibleStack: Array<{ name: string; kind: "browser" | "template"; zIndex: number; box: Box; opaque: boolean }> = [];
     if (!appLayer.hidden) {
       const box = boxOf(appLayer);
       layerSummaries.push({
@@ -666,7 +685,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
         visible: true,
         box: [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)],
       });
-      visibleStack.push({ name: "app", zIndex: Number(appLayer.style.zIndex || 20), box, opaque: true });
+      visibleStack.push({ name: "app", kind: "browser", zIndex: Number(appLayer.style.zIndex || 20), box, opaque: true });
     }
 
     for (const record of layers.values()) {
@@ -770,6 +789,7 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
 
       visibleStack.push({
         name: record.name,
+        kind: "template",
         zIndex: record.zIndex,
         box: checkBox,
         opaque: hasOpaqueFill(element),
@@ -777,11 +797,11 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     }
 
     for (const lower of visibleStack) {
-      if (lower.name === "app") continue;
+      if (lower.kind === "browser") continue;
       const lowerArea = lower.box.width * lower.box.height;
       if (lowerArea <= 0) continue;
       for (const higher of visibleStack) {
-        if (higher.name === lower.name || higher.zIndex <= lower.zIndex || !higher.opaque) continue;
+        if (higher === lower || higher.zIndex <= lower.zIndex || !higher.opaque) continue;
         const covered = rectIntersectionArea(lower.box, higher.box);
         if (covered >= lowerArea - 1) {
           hardErrors.push({

@@ -488,6 +488,12 @@ func (stage *Stage) isBrowserLayer(name string) bool {
 	return stage.browserLayerName != "" && name == stage.browserLayerName
 }
 
+func (stage *Stage) hasLayer(name string) bool {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	return stage.liveLayers[name] != nil
+}
+
 func (stage *Stage) snapshotLayerState() (map[string]*_LayerState, string) {
 	stage.layerLock.Lock()
 	defer stage.layerLock.Unlock()

@@ -70,6 +70,11 @@ func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film
 	clock := newFrameClock(film.FrameRate(ioc.GetProvided[script.Script](ctx).Moviefilm.FramesPerSecond))
 	ctx, fail := context.WithCancelCause(ioc.WithOverride(ctx, ioc.As[film.PlayClock](clock)))
 	defer fail(nil)
+	var maxLength *time.Duration
+	if picture == nil && scenePlay.To != nil && scenePlay.From == *scenePlay.To && scenePlay.ToOffset != nil {
+		limit := max(*scenePlay.ToOffset-scenePlay.FromOffset, 0)
+		maxLength = &limit
+	}
 	var played film.Played
 	var camera *_Camera
 	var playErr error
@@ -78,7 +83,7 @@ func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film
 		case err != nil:
 			playErr = err
 		case moment.Kind == film.SceneSet:
-			camera, playErr = stage.startFilming(clock, picture, scenePlay.Scene.Transition, fast, fail)
+			camera, playErr = stage.startFilming(clock, picture, scenePlay.Scene.Transition, fast, maxLength, fail)
 		default:
 			played.Note(moment, clock.started)
 		}

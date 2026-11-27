@@ -94,35 +94,55 @@ func (stage *Stage) inEveryFrame(cut <-chan struct{}, function string, arguments
 	main := stage.page.MainFrame()
 	frames := stage.page.Frames()
 	mainAnswered := make(chan error, 1)
-	answered := make(chan struct{}, len(frames))
+	childAnswered := make(chan struct{}, len(frames))
 	sawMain := false
+	childCount := 0
 	for _, frame := range frames {
-		isMain := !sawMain && frame == main
-		if isMain {
-			sawMain = true
+		if isCut(cut) {
+			break
 		}
-		go func() {
-			_, err := frame.Evaluate(function, arguments...)
-			if isMain {
+		if !sawMain && frame == main {
+			sawMain = true
+			target := frame
+			go func() {
+				_, err := target.Evaluate(function, arguments...)
 				mainAnswered <- err
-			}
-			answered <- struct{}{}
+			}()
+			continue
+		}
+		childCount++
+		target := frame
+		go func() {
+			_, _ = target.Evaluate(function, arguments...)
+			childAnswered <- struct{}{}
 		}()
 	}
-	for range frames {
+	var mainErr error
+	mainDone := !sawMain
+	childrenRemaining := childCount
+	wasCut := false
+	for !mainDone || (!wasCut && childrenRemaining > 0) {
+		if wasCut {
+			mainErr = <-mainAnswered
+			mainDone = true
+			break
+		}
 		select {
-		case <-answered:
+		case mainErr = <-mainAnswered:
+			mainDone = true
+		case <-childAnswered:
+			childrenRemaining--
 		case <-cut:
-			return true, nil
+			wasCut = true
 		}
 	}
-	if isCut(cut) {
+	if wasCut || isCut(cut) {
 		return true, nil
 	}
 	if !sawMain {
 		return false, nil
 	}
-	return false, fault.Wrap(<-mainAnswered, "stage: moving the page clock")
+	return false, fault.Wrap(mainErr, "stage: moving the page clock")
 }
 
 func isCut(cut <-chan struct{}) bool {

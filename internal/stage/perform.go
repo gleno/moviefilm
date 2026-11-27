@@ -127,7 +127,7 @@ func (hands _Hands) findTargetBox(target string, forLayer string) (_Box, error) 
 	if !ok {
 		return _Box{}, fault.Errorf("stage: layer %q target %q is not \"<layer> <selector>\"", forLayer, target)
 	}
-	if hands.stage.isBrowserLayer(targetLayer) || targetLayer == "app" {
+	if hands.stage.isBrowserLayer(targetLayer) || (targetLayer == "app" && !hands.stage.hasLayer("app")) {
 		return hands.findAppBox(targetLayer, selector, forLayer)
 	}
 	raw, err := hands.stage.call("measureInLayer", targetLayer, selector)

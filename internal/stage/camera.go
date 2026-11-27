@@ -67,6 +67,7 @@ type _Camera struct {
 	clock       *_FrameClock
 	transition  *script.Transition
 	fast        bool
+	maxLength   *time.Duration
 	lastShot    []byte
 	cut         chan struct{}
 	filmed      chan error
@@ -74,8 +75,8 @@ type _Camera struct {
 	end         func() (time.Duration, error)
 }
 
-func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, fail context.CancelCauseFunc) (*_Camera, error) {
-	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, cut: make(chan struct{}), filmed: make(chan error, 1)}
+func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, maxLength *time.Duration, fail context.CancelCauseFunc) (*_Camera, error) {
+	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, maxLength: maxLength, cut: make(chan struct{}), filmed: make(chan error, 1)}
 	camera.stopFilming = sync.OnceValues(camera.cutAndJoin)
 	camera.end = sync.OnceValues(camera.stop)
 	if err := stage.holdPageClocks(); err != nil {
@@ -109,6 +110,10 @@ func (camera *_Camera) film() error {
 	frameRate := camera.clock.frameRate
 	for frame := 1; ; frame++ {
 		if isCut(camera.cut) {
+			return nil
+		}
+		if camera.maxLength != nil && camera.clock.length() >= *camera.maxLength {
+			<-camera.cut
 			return nil
 		}
 		due := time.Now().Add(frameRate.LengthOf(1))
@@ -163,8 +168,13 @@ func (camera *_Camera) cutAndJoin() (time.Duration, error) {
 	filmErr := <-camera.filmed
 	length := camera.clock.length()
 	var lastErr error
-	if camera.picture != nil && len(camera.lastShot) > 0 {
-		lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+	if camera.picture != nil && filmErr == nil {
+		if shot, err := camera.stage.shootFrame(); err == nil {
+			camera.lastShot = shot
+		}
+		if len(camera.lastShot) > 0 {
+			lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+		}
 	}
 	return length, fault.Coalesce(filmErr, lastErr)
 }
