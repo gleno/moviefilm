@@ -58,21 +58,22 @@ type Assembled struct {
 }
 
 type _Session struct {
-	turn           sync.Mutex
-	opening        Opening
-	root           context.Context
-	showRoot       context.Context
-	cancelShows    context.CancelCauseFunc
-	stage          *stage.Stage
-	stageDensity   float64
-	clock          *_Clock
-	situation      *_Situation
-	sources        _Sources
-	loadedOnce     bool
-	filmedScenes   map[int]film.FilmedScene
-	stopSetup      func()
-	stopSetupWatch func() bool
-	stopWatching   func() error
+	turn              sync.Mutex
+	opening           Opening
+	root              context.Context
+	showRoot          context.Context
+	cancelShows       context.CancelCauseFunc
+	stage             *stage.Stage
+	stageDensity      float64
+	stageNeedsRestore bool
+	clock             *_Clock
+	situation         *_Situation
+	sources           _Sources
+	loadedOnce        bool
+	filmedScenes      map[int]film.FilmedScene
+	stopSetup         func()
+	stopSetupWatch    func() bool
+	stopWatching      func() error
 }
 
 func (session *_Session) showParent() context.Context {
@@ -155,14 +156,16 @@ func (session *_Session) reload() {
 	clamped := show.clamp(place.at)
 	if !session.loadedOnce {
 		session.loadedOnce = true
+		session.stageNeedsRestore = false
 		session.perform(show, film.ResolvedPoint{SceneIndex: clamped.Scene})
 		return
 	}
-	if stageReset {
+	if stageReset || session.stageNeedsRestore {
 		if err := session.restoreStageTo(show.ctx, show, clamped.Scene, show.positionAt(clamped)); err != nil {
 			session.situation.enter(_Broken{_Place: _Place{show: show, at: clamped}, problem: err.Error()})
 			return
 		}
+		session.stageNeedsRestore = false
 	}
 	session.situation.enter(_Showing{_Place: _Place{show: show, at: clamped}})
 }
@@ -196,6 +199,7 @@ func (session *_Session) rehearse(sources *_Sources) (*_Show, bool, error) {
 	stageReset := !session.loadedOnce || (session.stage != nil && session.stage.NeedsLoad(loaded))
 	var loadedSources []string
 	if stageReset {
+		session.stageNeedsRestore = true
 		loadedSources, err = session.stage.Load(show.ctx)
 	} else {
 		loadedSources, err = session.stage.ReloadTemplates(show.ctx)
@@ -380,6 +384,9 @@ func (session *_Session) gotoAddress(ctx context.Context, written string, play b
 	} else {
 		session.clock.pause()
 	}
+	if !resolved.FromLive {
+		session.stageNeedsRestore = false
+	}
 	session.perform(show, resolved)
 	if !play {
 		if err := session.awaitStillness(ctx); err != nil {
@@ -539,6 +546,9 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 		}
 		frames, report, err := session.stage.CaptureVirtualRange(commandCtx, plannedRange, every)
 		if err == nil {
+			if !isLiveRange {
+				session.stageNeedsRestore = false
+			}
 			session.situation.enter(_Showing{_Place: endPlaceOf(show, plannedRange.Scenes[len(plannedRange.Scenes)-1])})
 		}
 		watchErr := session.watchStage()
@@ -578,6 +588,9 @@ func (session *_Session) shoot(ctx context.Context, request ShotRequest) (ShotRe
 		commandCtx, cancelCommand := session.commandContext(ctx, show.ctx)
 		defer cancelCommand()
 		shot, report, err := session.stage.CaptureVirtualPoint(commandCtx, hurry, target)
+		if err == nil {
+			session.stageNeedsRestore = false
+		}
 		watchErr := session.watchStage()
 		return ShotResult{Jpeg: shot, At: request.At, Report: report}, fault.Coalesce(err, watchErr)
 	}
@@ -704,14 +717,20 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 	defer func() {
 		var restoreErr error
 		if densityOverridden {
+			session.stageNeedsRestore = true
 			if _, loadErr := session.stage.Load(show.ctx); loadErr != nil {
 				restoreErr = loadErr
 			} else {
 				session.stageDensity = show.loaded.Moviefilm.PixelDensity()
 				if show.ctx.Err() == nil {
 					restoreErr = session.restoreStageTo(show.ctx, show, reachedPlace.at.Scene, reachedPosition)
+					if restoreErr == nil {
+						session.stageNeedsRestore = false
+					}
 				}
 			}
+		} else if !isLiveTake && err == nil {
+			session.stageNeedsRestore = false
 		}
 		watchErr := session.watchStage()
 		err = fault.Coalesce(err, restoreErr, watchErr)

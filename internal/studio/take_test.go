@@ -1023,3 +1023,125 @@ moviefilm:
 		test.Fatalf("PerformStep click on #after did not fire: #clicked-after count = %d, want 1", clickedAfter)
 	}
 }
+
+func TestLoadResetReloadRecoversVisibleStageAfterTemplatePageError(test *testing.T) {
+	opened := openStudio(test)
+	if err := opened.studio.Goto(test.Context(), "click_scene", false); err != nil {
+		test.Fatal(err)
+	}
+
+	originalScriptBytes, err := os.ReadFile(opened.path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	originalScript := string(originalScriptBytes)
+	resized := strings.Replace(originalScript, "size: {width: 640, height: 360}", "size: {width: 800, height: 450}", 1)
+	if resized == originalScript {
+		test.Fatal("failed to replace moviefilm.size in test script")
+	}
+
+	swatchPath := filepath.Join(opened.dir, "mfs", "swatch.tsx")
+	originalSwatchBytes, err := os.ReadFile(swatchPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	originalSwatch := string(originalSwatchBytes)
+
+	writeStudioFile(test, opened.path, resized)
+	writeStudioFile(test, swatchPath, "throw new Error(\"boom\");\n"+originalSwatch)
+	opened.studio.Settle(test.Context())
+
+	if state := opened.studio.State(); state.Status != brokenStatus || state.Problem == "" {
+		test.Fatalf("expected broken status after top-level template throw during size reload, got %+v", state)
+	}
+
+	writeStudioFile(test, swatchPath, originalSwatch)
+	opened.studio.Settle(test.Context())
+
+	state := opened.studio.State()
+	if state.Problem != "" || state.Status == brokenStatus {
+		test.Fatalf("expected recovery after fixing template throw, got %+v", state)
+	}
+	if state.Size != (script.Size{Width: 800, Height: 450}) {
+		test.Fatalf("state.Size = %+v, want 800x450", state.Size)
+	}
+
+	shot, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(shot.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if img.Bounds().Dx() != 800 || img.Bounds().Dy() != 450 {
+		test.Fatalf("Shot(At: here) after recovery was %dx%d, want 800x450", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+	if len(shot.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after recovery had empty Layers report")
+	}
+	goAnswer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#go').length`})
+	if err != nil {
+		test.Fatalf("inspecting #go after recovery failed: %v", err)
+	}
+	if count, parseErr := strconv.Atoi(fmt.Sprint(goAnswer.(map[string]any)["result"])); parseErr != nil || count != 1 {
+		test.Fatalf("expected #go count 1 after recovery, got %+v (%v)", goAnswer, parseErr)
+	}
+}
+
+func TestLoadResetReloadRecoversVisibleStageAfterRestoreFailure(test *testing.T) {
+	opened := openStudio(test)
+	if err := opened.studio.Goto(test.Context(), "after_click", false); err != nil {
+		test.Fatal(err)
+	}
+
+	originalScriptBytes, err := os.ReadFile(opened.path)
+	if err != nil {
+		test.Fatal(err)
+	}
+	originalScript := string(originalScriptBytes)
+	resized := strings.Replace(originalScript, "size: {width: 640, height: 360}", "size: {width: 800, height: 450}", 1)
+	if resized == originalScript {
+		test.Fatal("failed to replace moviefilm.size in test script")
+	}
+	brokenRestore := strings.Replace(resized, `- click: "#go"`, "- layer: {name: pointer, show: true, at: \"app #missing\"}\n                - click: \"#go\"", 1)
+	if brokenRestore == resized {
+		test.Fatal("failed to inject failing restore step in test script")
+	}
+
+	writeStudioFile(test, opened.path, brokenRestore)
+	opened.studio.Settle(test.Context())
+
+	if state := opened.studio.State(); state.Status != brokenStatus || state.Problem == "" {
+		test.Fatalf("expected broken status when restoreStageTo fails after size change, got %+v", state)
+	}
+
+	writeStudioFile(test, opened.path, resized)
+	opened.studio.Settle(test.Context())
+
+	state := opened.studio.State()
+	if state.Problem != "" || state.Status == brokenStatus {
+		test.Fatalf("expected recovery after fixing restore step, got %+v", state)
+	}
+	shot, err := opened.studio.Shot(test.Context(), ShotRequest{At: "here"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(shot.Jpeg))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if img.Bounds().Dx() != 800 || img.Bounds().Dy() != 450 {
+		test.Fatalf("Shot(At: here) after restore recovery was %dx%d, want 800x450", img.Bounds().Dx(), img.Bounds().Dy())
+	}
+	if len(shot.Report.Layers) == 0 {
+		test.Fatalf("Shot(At: here) after restore recovery had empty Layers report")
+	}
+	doneAnswer, err := opened.studio.Inspect(test.Context(), Question{Side: stage.InApp, Expression: `document.querySelectorAll('#done').length`})
+	if err != nil {
+		test.Fatalf("inspecting #done after restore recovery failed: %v", err)
+	}
+	if count, parseErr := strconv.Atoi(fmt.Sprint(doneAnswer.(map[string]any)["result"])); parseErr != nil || count < 1 {
+		test.Fatalf("expected #done count >= 1 after restore recovery, got %+v (%v)", doneAnswer, parseErr)
+	}
+}

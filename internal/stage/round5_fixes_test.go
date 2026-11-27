@@ -1,10 +1,14 @@
 package stage
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/gleno/ioc"
+
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/script"
 )
 
 func TestCaptureVirtualPointAdvancesTimersAndAnimationsAfterLayerMount(test *testing.T) {
@@ -247,5 +251,89 @@ moviefilm:
 	}
 	if elapsed < 20 || elapsed > 70 {
 		test.Errorf("at FromOffset=40ms in parallel step, elapsed=%.2fms, want within [20, 70]", elapsed)
+	}
+}
+
+func TestLoadFailureKeepsNeedsLoadTrue(test *testing.T) {
+	validCard := `export function Card() { return <div style={{ width: "100%", height: "100%", background: "#00ff00" }} />; }`
+	brokenCard := `throw new Error("module init failed"); export function Card() { return <div />; }`
+	opened, dir := openInlineStage(test, `
+voices:
+  mascot: {provider: silent, model: none, id: none, default: true}
+
+templates:
+  card:
+    jsx: mfs/card.tsx
+
+moviefilm:
+  size: {width: 640, height: 360}
+  fps: 30
+  captions: {burn: false, file: false}
+  scenes:
+    - id: intro
+      layers:
+        - name: card
+          template: card
+      steps:
+        - say: "Hello."
+`, map[string]string{"mfs/card.tsx": validCard})
+
+	if opened.stage.NeedsLoad(opened.loaded) {
+		test.Fatalf("expected NeedsLoad to be false after initial Load")
+	}
+
+	scriptPath := filepath.Join(dir, "script.jaml")
+	cardPath := filepath.Join(dir, "mfs", "card.tsx")
+	writeFile(test, scriptPath, `
+voices:
+  mascot: {provider: silent, model: none, id: none, default: true}
+
+templates:
+  card:
+    jsx: mfs/card.tsx
+
+moviefilm:
+  size: {width: 800, height: 450}
+  fps: 30
+  captions: {burn: false, file: false}
+  scenes:
+    - id: intro
+      layers:
+        - name: card
+          template: card
+      steps:
+        - say: "Hello."
+`)
+	writeFile(test, cardPath, brokenCard)
+
+	brokenLoaded, err := script.Load(opened.ctx, scriptPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if !opened.stage.NeedsLoad(brokenLoaded) {
+		test.Fatalf("expected NeedsLoad to be true after size change")
+	}
+	brokenCtx := ioc.WithOverride(opened.ctx, brokenLoaded)
+	if _, err := opened.stage.Load(brokenCtx); err == nil {
+		test.Fatalf("expected Load to fail when template throws at module evaluation")
+	}
+	if !opened.stage.NeedsLoad(brokenLoaded) {
+		test.Fatalf("expected NeedsLoad to stay true after failed Load")
+	}
+
+	writeFile(test, cardPath, validCard)
+	fixedLoaded, err := script.Load(opened.ctx, scriptPath)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if !opened.stage.NeedsLoad(fixedLoaded) {
+		test.Fatalf("expected NeedsLoad to stay true for fixed script after failed Load")
+	}
+	fixedCtx := ioc.WithOverride(opened.ctx, fixedLoaded)
+	if _, err := opened.stage.Load(fixedCtx); err != nil {
+		test.Fatalf("expected Load to succeed after fixing template, got %v", err)
+	}
+	if opened.stage.NeedsLoad(fixedLoaded) {
+		test.Fatalf("expected NeedsLoad to be false after successful Load")
 	}
 }

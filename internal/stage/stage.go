@@ -126,8 +126,8 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	if err := stage.drawAt(loaded.Moviefilm.PixelDensity()); err != nil {
 		return nil, err
 	}
-	stage.size = loaded.Moviefilm.Size
-	if err := stage.page.SetViewportSize(stage.size.Width, stage.size.Height); err != nil {
+	stage.loaded = false
+	if err := stage.page.SetViewportSize(loaded.Moviefilm.Size.Width, loaded.Moviefilm.Size.Height); err != nil {
 		return nil, fault.Wrap(err, "stage: sizing the page")
 	}
 	site, _ := siteOfTheFirstFilmedPage(loaded.Moviefilm.Scenes)
@@ -139,9 +139,13 @@ func (stage *Stage) Load(ctx context.Context) ([]string, error) {
 	if _, err := stage.page.AddScriptTag(playwright.PageAddScriptTagOptions{Content: playwright.String(bundle.code)}); err != nil {
 		return nil, fault.Wrap(err, "stage: starting the templates")
 	}
+	if err := stage.takePageError(); err != nil {
+		return bundle.sources, err
+	}
+	stage.size = loaded.Moviefilm.Size
 	stage.site = site
 	stage.loaded = true
-	return bundle.sources, stage.takePageError()
+	return bundle.sources, nil
 }
 
 func (stage *Stage) NeedsLoad(loaded script.Script) bool {
