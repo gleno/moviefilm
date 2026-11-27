@@ -1200,7 +1200,7 @@ moviefilm:
 	}
 }
 
-func TestReadParallelRejectsMultiStepSpeakingBranch(test *testing.T) {
+func TestReadParallelRejectsMultipleSpeakingBranches(test *testing.T) {
 	baseCtx, baseLoaded := loadFilmContext(test, `
 voices:
   v: {provider: silent, model: m, id: i, default: true}
@@ -1215,45 +1215,369 @@ moviefilm:
       steps:
         - wait: 1s
 `, speech.Silent{})
-	waitStep := baseLoaded.Moviefilm.Scenes[0].Steps[0]
+	loaded := baseLoaded
+	scene := loaded.Moviefilm.Scenes[0]
+	scene.Steps = []script.Step{{Parallel: []script.Branch{
+		{Steps: []script.Step{{Say: &script.SayStep{Text: "One."}}}},
+		{Steps: []script.Step{{Say: &script.SayStep{Text: "Two."}}}},
+	}}}
+	loaded.Moviefilm.Scenes = []script.Scene{scene}
+	ctx := ioc.WithOverride(baseCtx, loaded)
+	if _, err := Plan(ctx); err == nil {
+		test.Fatalf("Plan succeeded for multiple speaking branches, want error")
+	}
+}
 
-	cases := []struct {
-		name     string
-		branches []script.Branch
-	}{
-		{
-			name: "leading step before say",
-			branches: []script.Branch{
-				{Steps: []script.Step{waitStep, {Say: &script.SayStep{Text: "Hi."}}}},
-				{Steps: []script.Step{waitStep}},
-			},
-		},
-		{
-			name: "trailing step after say",
-			branches: []script.Branch{
-				{Steps: []script.Step{{Say: &script.SayStep{Text: "Hi."}}, waitStep}},
-				{Steps: []script.Step{waitStep}},
-			},
-		},
-		{
-			name: "multiple speaking branches",
-			branches: []script.Branch{
-				{Steps: []script.Step{{Say: &script.SayStep{Text: "One."}}}},
-				{Steps: []script.Step{{Say: &script.SayStep{Text: "Two."}}}},
-			},
-		},
+type _ScaledVoice struct {
+	perCharacter time.Duration
+	calls        *[]string
+}
+
+func (voice _ScaledVoice) SynthesizeVoice(_ context.Context, _ script.Voice, text string) (speech.Spoken, error) {
+	if voice.calls != nil {
+		*voice.calls = append(*voice.calls, text)
+	}
+	runes := []rune(text)
+	starts := make([]time.Duration, len(runes))
+	for index := range runes {
+		starts[index] = time.Duration(index) * voice.perCharacter
+	}
+	length := time.Duration(len(runes)) * voice.perCharacter
+	return speech.Spoken{
+		Clip:            sound.Clip{Audio: []byte("fake")},
+		Length:          length,
+		CharacterStarts: starts,
+	}, nil
+}
+
+func TestParallelMultiStepSpeakingBranchKeepsFlatStretchesAndPreservesOptimisticJoining(test *testing.T) {
+	var ttsCalls []string
+	ctx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+sounds:
+  bang: {description: bang, duration: 500ms}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b, c]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: joined
+      layers: [{name: main, template: slide, args: {title: One}, state: a}]
+      steps:
+        - parallel:
+            - say: "First <@x> line."
+            - steps:
+                - wait: {cue: x}
+                - layer: {name: main, state: b}
+        - parallel:
+            - say: "Second <@x> line."
+            - steps:
+                - wait: {cue: x}
+                - layer: {name: main, state: c}
+    - id: multi
+      layers: [{name: main, template: slide, args: {title: Two}}]
+      steps:
+        - parallel:
+            - steps:
+                - say: "First <@a> part."
+                - wait: 400ms
+                - say: "Watch <bang:wait> and <@b> done."
+            - steps:
+                - wait: {cue: a}
+                - layer: {name: main, state: b, until: b}
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond, calls: &ttsCalls})
+
+	planned, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
 	}
 
-	for _, testCase := range cases {
-		test.Run(testCase.name, func(subtest *testing.T) {
-			loaded := baseLoaded
-			scene := loaded.Moviefilm.Scenes[0]
-			scene.Steps = []script.Step{{Parallel: testCase.branches}}
-			loaded.Moviefilm.Scenes = []script.Scene{scene}
-			ctx := ioc.WithOverride(baseCtx, loaded)
-			if _, err := Plan(ctx); err == nil {
-				subtest.Fatalf("Plan succeeded for %s, want error", testCase.name)
+	joinedScene := planned[0]
+	if len(joinedScene.ScenePlay.Stretches) != 1 || len(joinedScene.Heard) != 1 {
+		test.Fatalf("adjacent single-say cue parallels produced %d stretches / %d heard, want 1/1 (optimistic join)", len(joinedScene.ScenePlay.Stretches), len(joinedScene.Heard))
+	}
+	if len(joinedScene.ScenePlay.Stretches[0].Steps) != 2 {
+		test.Fatalf("joined stretch steps = %d, want 2", len(joinedScene.ScenePlay.Stretches[0].Steps))
+	}
+	step0 := joinedScene.ScenePlay.Stretches[0].Steps[0]
+	step1 := joinedScene.ScenePlay.Stretches[0].Steps[1]
+	if step0.Parallel == nil || step1.Parallel == nil {
+		test.Fatalf("expected ParallelPlan on both joined steps")
+	}
+	if step0.Parallel.JoinAt != (Position{Stretch: 0, Step: 1}) {
+		test.Fatalf("step0 JoinAt = %+v, want {0 1}", step0.Parallel.JoinAt)
+	}
+	if step1.Parallel.JoinAt != (Position{Stretch: 0, Step: 2}) {
+		test.Fatalf("step1 JoinAt = %+v, want {0 2}", step1.Parallel.JoinAt)
+	}
+	if len(ttsCalls) == 0 || strings.Contains(ttsCalls[0], "<@") {
+		test.Fatalf("TTS calls leaked cue marker: %q", ttsCalls)
+	}
+
+	multiScene := planned[1]
+	if len(multiScene.ScenePlay.Stretches) != 4 || len(multiScene.Heard) != 4 {
+		test.Fatalf("multi-stretch parallel stretches/heard = %d/%d, want 4/4", len(multiScene.ScenePlay.Stretches), len(multiScene.Heard))
+	}
+	launch := multiScene.ScenePlay.Stretches[0].Steps[0]
+	if launch.Parallel == nil {
+		test.Fatalf("expected ParallelPlan on multi-stretch launch step")
+	}
+	if launch.Parallel.JoinAt != (Position{Stretch: 3, Step: 1}) {
+		test.Fatalf("multi-stretch JoinAt = %+v, want {3 1}", launch.Parallel.JoinAt)
+	}
+	cueA := launch.Parallel.Cues["a"]
+	cueB := launch.Parallel.Cues["b"]
+	wantA := 5 * 50 * time.Millisecond
+	firstLen := time.Duration(len("First part.")) * 50 * time.Millisecond
+	watchLen := time.Duration(len("Watch")) * 50 * time.Millisecond
+	wantB := firstLen + 400*time.Millisecond + watchLen + 500*time.Millisecond + 3*50*time.Millisecond
+	if cueA.At != wantA || !cueA.Static {
+		test.Fatalf("cue a = %+v, want At=%s Static=true", cueA, wantA)
+	}
+	if cueB.At != wantB || !cueB.Static {
+		test.Fatalf("cue b = %+v, want At=%s Static=true", cueB, wantB)
+	}
+	branchSteps := launch.Branches[0].Steps
+	if got := time.Duration(branchSteps[0].ResolvedWait().Duration); got != wantA || !branchSteps[0].ResolvedWait().BoundCue() {
+		test.Fatalf("wait cue a duration = %s (bound=%v), want %s", got, branchSteps[0].ResolvedWait().BoundCue(), wantA)
+	}
+	if got := time.Duration(branchSteps[1].Layer.Over); got != wantB-wantA || branchSteps[1].Layer.Until != "" {
+		test.Fatalf("layer until b over = %s (until=%q), want %s", got, branchSteps[1].Layer.Until, wantB-wantA)
+	}
+}
+
+func TestSpeechCuesRetimeAutomaticallyOnRevoicingAndRejectOverruns(test *testing.T) {
+	scriptBody := `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b, c]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - parallel:
+            - say: "Alpha <@a> beta <@b> gamma <@c>."
+            - steps:
+                - wait: {cue: a}
+                - layer: {name: main, state: b, until: b}
+                - layer: {name: main, state: c, until: c}
+`
+	fastCtx, _ := loadFilmContext(test, scriptBody, _ScaledVoice{perCharacter: 40 * time.Millisecond})
+	slowCtx, _ := loadFilmContext(test, scriptBody, _ScaledVoice{perCharacter: 80 * time.Millisecond})
+
+	fastPlanned, err := Plan(fastCtx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	slowPlanned, err := Plan(slowCtx)
+	if err != nil {
+		test.Fatal(err)
+	}
+
+	fastBranch := fastPlanned[0].ScenePlay.Stretches[0].Steps[0].Branches[0].Steps
+	slowBranch := slowPlanned[0].ScenePlay.Stretches[0].Steps[0].Branches[0].Steps
+	if time.Duration(slowBranch[0].ResolvedWait().Duration) != 2*time.Duration(fastBranch[0].ResolvedWait().Duration) {
+		test.Fatalf("wait cue a did not scale 2x: fast=%s slow=%s", time.Duration(fastBranch[0].ResolvedWait().Duration), time.Duration(slowBranch[0].ResolvedWait().Duration))
+	}
+	if time.Duration(slowBranch[1].Layer.Over) != 2*time.Duration(fastBranch[1].Layer.Over) {
+		test.Fatalf("layer until b did not scale 2x: fast=%s slow=%s", time.Duration(fastBranch[1].Layer.Over), time.Duration(slowBranch[1].Layer.Over))
+	}
+	if time.Duration(slowBranch[2].Layer.Over) != 2*time.Duration(fastBranch[2].Layer.Over) {
+		test.Fatalf("layer until c did not scale 2x: fast=%s slow=%s", time.Duration(fastBranch[2].Layer.Over), time.Duration(slowBranch[2].Layer.Over))
+	}
+
+	waitOverrunCtx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - parallel:
+            - say: "Hi <@early> there."
+            - steps:
+                - wait: 2s
+                - wait: {cue: early}
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond})
+	if _, err := Plan(waitOverrunCtx); err == nil || !strings.Contains(err.Error(), `cue "early"`) {
+		test.Fatalf("static wait overrun err = %v, want cue early error", err)
+	}
+
+	untilOverrunCtx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - parallel:
+            - say: "Hi <@early> there."
+            - steps:
+                - wait: 2s
+                - layer: {name: main, state: b, until: early}
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond})
+	if _, err := Plan(untilOverrunCtx); err == nil || !strings.Contains(err.Error(), `cue "early"`) {
+		test.Fatalf("static until overrun err = %v, want cue early error", err)
+	}
+
+	dynamicSpeakingUntilCtx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers:
+        - name: main
+          template: slide
+          args: {title: One}
+        - name: app
+          browser: {url: "http://localhost:8080"}
+      steps:
+        - parallel:
+            - steps:
+                - wait: {ready: "#loaded"}
+                - say: "Now <@after> ready."
+            - layer: {name: main, state: b, until: after}
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond})
+	if _, err := Plan(dynamicSpeakingUntilCtx); err == nil || !strings.Contains(err.Error(), "dynamic ready") {
+		test.Fatalf("until after dynamic speaking ready err = %v, want dynamic ready error", err)
+	}
+
+	dynamicSiblingCtx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers:
+        - name: main
+          template: slide
+          args: {title: One}
+        - name: app
+          browser: {url: "http://localhost:8080"}
+      steps:
+        - parallel:
+            - say: "Wait <@a> then <@b> finish."
+            - steps:
+                - wait: {ready: "#loaded"}
+                - wait: {cue: a}
+                - layer: {name: main, state: b, until: b}
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond})
+	dynamicPlanned, err := Plan(dynamicSiblingCtx)
+	if err != nil {
+		test.Fatalf("dynamic sibling cue wait/until failed: %v", err)
+	}
+	dynSteps := dynamicPlanned[0].ScenePlay.Stretches[0].Steps[0].Branches[0].Steps
+	if dynSteps[1].ResolvedWait().Cue != "a" || dynSteps[1].ResolvedWait().BoundCue() {
+		test.Fatalf("post-ready wait cue should stay unbound dynamic: %+v", dynSteps[1].ResolvedWait())
+	}
+	if dynSteps[2].Layer.Until != "b" || dynSteps[2].Layer.Over != 0 {
+		test.Fatalf("post-ready layer until should stay runtime-resolved: %+v", dynSteps[2].Layer)
+	}
+}
+
+func TestSpeechCuesRangeSlicingAndWebVttStripCueMarkers(test *testing.T) {
+	ctx, _ := loadFilmContext(test, `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}, states: [a, b]}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  captions: {burn: false, file: true}
+  scenes:
+    - id: one
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps:
+        - anchor: before_parallel
+        - parallel:
+            - steps:
+                - say: "First <@a> stretch."
+                - wait: 400ms
+                - say: "Second <@b> stretch."
+            - steps:
+                - wait: {cue: a}
+                - layer: {name: main, state: b, until: b}
+        - anchor: after_parallel
+        - say: "After."
+`, _ScaledVoice{perCharacter: 50 * time.Millisecond})
+
+	planned, err := Plan(ctx)
+	if err != nil {
+		test.Fatal(err)
+	}
+	scenePlay := planned[0].ScenePlay
+	for _, stretch := range scenePlay.Stretches {
+		for _, stepPlay := range stretch.Steps {
+			if strings.Contains(stepPlay.Caption, "<@") {
+				test.Fatalf("caption leaked cue marker: %q", stepPlay.Caption)
 			}
-		})
+		}
+	}
+	total := scenePlay.TotalLength()
+	played := Played{
+		StretchStarts: map[int]time.Duration{},
+		StretchEnds:   map[int]time.Duration{},
+		Length:        total,
+	}
+	var cursor time.Duration
+	for index, stretch := range scenePlay.Stretches {
+		played.StretchStarts[index] = cursor
+		played.StretchEnds[index] = cursor + stretch.Length
+		cursor += stretch.Length + stretch.Linger
+	}
+	assembly := Assembly{Chunks: []Chunk{{Length: total}}}
+	vtt := writeWebVtt(assembly.captionCues(planned, []Played{played}))
+	if strings.Contains(vtt, "<@") || !strings.Contains(vtt, "First stretch.") || !strings.Contains(vtt, "Second stretch.") {
+		test.Fatalf("unexpected WebVTT output:\n%s", vtt)
+	}
+
+	midRange, err := script.ParseRange("900ms..1.6s")
+	if err != nil {
+		test.Fatal(err)
+	}
+	sliced, err := PlanRange(ctx, &midRange)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(sliced.Scenes) != 1 || sliced.Scenes[0].ScenePlay.From.Stretch < 1 {
+		test.Fatalf("mid-parallel time slice From = %+v, want Stretch >= 1", sliced.Scenes[0].ScenePlay.From)
+	}
+
+	afterRange, err := script.ParseRange("after_parallel..end")
+	if err != nil {
+		test.Fatal(err)
+	}
+	afterSliced, err := PlanRange(ctx, &afterRange)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(afterSliced.Scenes) != 1 || afterSliced.Scenes[0].ScenePlay.From.Stretch != 4 {
+		test.Fatalf("after_parallel slice From = %+v, want Stretch == 4", afterSliced.Scenes[0].ScenePlay.From)
 	}
 }

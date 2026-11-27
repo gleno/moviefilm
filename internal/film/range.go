@@ -321,7 +321,7 @@ func planAnchorRange(ctx context.Context, loaded script.Script, chosen script.Ra
 	var planned []PlannedScene
 	for index := fromScene; index <= lastIncluded; index++ {
 		scene := scenes[index]
-		lines, err := _LineReader{script: loaded}.readScene(scene)
+		lines, err := (&_LineReader{script: loaded}).readScene(scene)
 		if err != nil {
 			return PlannedSceneListErr(err, index)
 		}
@@ -640,7 +640,7 @@ func BuildHurryScenes(loaded script.Script, targetScene int) []ScenePlay {
 	indices := BrowserScenesToHurryBefore(loaded, targetScene)
 	var plays []ScenePlay
 	for _, sceneIndex := range indices {
-		lines, err := _LineReader{script: loaded}.readScene(loaded.Moviefilm.Scenes[sceneIndex])
+		lines, err := (&_LineReader{script: loaded}).readScene(loaded.Moviefilm.Scenes[sceneIndex])
 		if err != nil {
 			continue
 		}

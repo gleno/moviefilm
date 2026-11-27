@@ -172,16 +172,19 @@ func (check _Check) sound(place _Place, name string) {
 	}
 }
 
-func (check _Check) soundMarks(place _Place, say string) {
+func (check _Check) soundMarks(place _Place, say string) []CueMark {
 	said, err := ReadSay(say)
 	if err != nil {
 		place.report("%v", err)
 	}
+	var cues []CueMark
 	for _, part := range said.Parts {
 		for _, soundMark := range part.SoundMarks {
 			check.sound(place, soundMark.Sound)
 		}
+		cues = append(cues, part.CueMarks...)
 	}
+	return cues
 }
 
 func (check _Check) templates(place _Place) {
@@ -632,11 +635,18 @@ func (check _Check) place(place _Place, placement Place, layers map[string]_Scen
 	}
 }
 
+type _CueLocation struct {
+	name  string
+	place _Place
+}
+
 type _BranchUsage struct {
-	speaks  bool
-	browser bool
-	layers  map[string]bool
-	says    []*SayStep
+	speaks   bool
+	browser  bool
+	layers   map[string]bool
+	says     []*SayStep
+	cueDecls []_CueLocation
+	cueRefs  []_CueLocation
 }
 
 func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode *yaml.Node, insideParallel bool) _BranchUsage {
@@ -666,9 +676,12 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode 
 
 	case step.Layer != nil:
 		usage.layers = map[string]bool{}
-		check.layerUpdate(place.key("layer"), scene, step)
+		check.layerUpdate(place.key("layer"), scene, step, findMappingValue(stepNode, "layer"), insideParallel)
 		if step.Layer.Name != "" {
 			usage.layers[step.Layer.Name] = true
+		}
+		if step.Layer.Until != "" {
+			usage.cueRefs = append(usage.cueRefs, _CueLocation{name: step.Layer.Until, place: place.key("layer").key("until")})
 		}
 
 	case step.Play != nil:
@@ -684,7 +697,13 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode 
 		sayPlace := place.key("say")
 		sayPlace.requireText("text", step.Say.Text)
 		check.voice(sayPlace, step.Say.Text, step.Say.Voice)
-		check.soundMarks(sayPlace, step.Say.Text)
+		for _, cue := range check.soundMarks(sayPlace, step.Say.Text) {
+			if !insideParallel {
+				sayPlace.report("cue marker %q can only be used inside parallel", "<@"+cue.Name+">")
+			} else {
+				usage.cueDecls = append(usage.cueDecls, _CueLocation{name: cue.Name, place: sayPlace})
+			}
+		}
 
 	case step.Wait != nil:
 		wait, err := check.script.resolveWait(check.ctx, step.Wait)
@@ -692,15 +711,33 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode 
 			place.key("wait").report("%v", err)
 			return usage
 		}
-		if wait.Duration == 0 && wait.Ready == nil {
-			place.key("wait").report("wait needs a duration or ready")
+		waitNode := findMappingValue(stepNode, "wait")
+		cueNode := findMappingValue(waitNode, "cue")
+		if wait.Duration == 0 && wait.Cue == "" && wait.Ready == nil {
+			place.key("wait").report("wait needs a duration, cue or ready")
+		}
+		if cueNode != nil && wait.Cue == "" {
+			place.key("wait").key("cue").report("is missing")
+		}
+		if wait.Cue != "" {
+			cuePlace := place.key("wait").key("cue")
+			if !identifierPattern.MatchString(wait.Cue) {
+				cuePlace.report("%q must start with a letter and use only letters, digits, - and _", wait.Cue)
+			}
+			if wait.Duration > 0 || findMappingValue(waitNode, "duration") != nil {
+				place.key("wait").report("wait cannot set both cue and duration")
+			}
+			if !insideParallel {
+				cuePlace.report("wait cue can only be used inside parallel")
+			}
+			usage.cueRefs = append(usage.cueRefs, _CueLocation{name: wait.Cue, place: cuePlace})
 		}
 		if wait.Ready != nil {
 			usage.browser = true
 			if !scene.hasBrowser {
 				place.key("wait").report("ready needs a browser layer in this scene")
 			}
-			check.ready(place.key("wait").key("ready"), wait.Ready, findMappingValue(findMappingValue(stepNode, "wait"), "ready"))
+			check.ready(place.key("wait").key("ready"), wait.Ready, findMappingValue(waitNode, "ready"))
 		}
 		step.resolvedWait = &wait
 		step.act = wait
@@ -774,7 +811,29 @@ func (check _Check) step(place _Place, scene *_SceneCheck, step *Step, stepNode 
 	return usage
 }
 
-func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step) {
+func checkLayerTiming(place _Place, update LayerUpdate, layerNode *yaml.Node, insideParallel bool) {
+	untilNode := findMappingValue(layerNode, "until")
+	if untilNode != nil && update.Until == "" {
+		place.key("until").report("is missing")
+		return
+	}
+	if update.Until == "" {
+		return
+	}
+	untilPlace := place.key("until")
+	if !identifierPattern.MatchString(update.Until) {
+		untilPlace.report("%q must start with a letter and use only letters, digits, - and _", update.Until)
+	}
+	if update.Over > 0 || findMappingValue(layerNode, "over") != nil {
+		place.report("layer cannot set both over and until")
+	}
+	if !insideParallel {
+		untilPlace.report("layer until can only be used inside parallel")
+	}
+}
+
+func (check _Check) layerUpdate(place _Place, scene *_SceneCheck, step *Step, layerNode *yaml.Node, insideParallel bool) {
+	checkLayerTiming(place, *step.Layer, layerNode, insideParallel)
 	if scene.layerCandidates != nil {
 		check.liveLayerUpdate(place, scene, step)
 		return
@@ -958,15 +1017,14 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 			branchUsage.speaks = branchUsage.speaks || stepUsage.speaks
 			branchUsage.browser = branchUsage.browser || stepUsage.browser
 			branchUsage.says = append(branchUsage.says, stepUsage.says...)
+			branchUsage.cueDecls = append(branchUsage.cueDecls, stepUsage.cueDecls...)
+			branchUsage.cueRefs = append(branchUsage.cueRefs, stepUsage.cueRefs...)
 			for layerName := range stepUsage.layers {
 				branchUsage.layers[layerName] = true
 			}
 		}
 		branchUsages[index] = branchUsage
 		if branchUsage.speaks {
-			if len(branch.Steps) != 1 || branch.Steps[0].Say == nil {
-				branchPlace.report("a speaking branch in parallel must be a single say step")
-			}
 			speakingBranches++
 			combined.speaks = true
 			combined.says = append(combined.says, branchUsage.says...)
@@ -990,6 +1048,33 @@ func (check _Check) parallel(place _Place, scene *_SceneCheck, branches []Branch
 	}
 	if browserBranches > 1 {
 		place.report("at most one branch in parallel may drive the browser")
+	}
+
+	declaredCues := map[string]string{}
+	for _, branchUsage := range branchUsages {
+		for _, decl := range branchUsage.cueDecls {
+			if previous, exists := declaredCues[decl.name]; exists {
+				decl.place.report("duplicate cue %q in this parallel block (already declared at %s)", decl.name, previous)
+			} else {
+				declaredCues[decl.name] = decl.place.path
+			}
+		}
+	}
+	for _, branchUsage := range branchUsages {
+		if branchUsage.speaks {
+			for _, ref := range branchUsage.cueRefs {
+				ref.place.report("cue %q cannot be referenced inside the speaking branch", ref.name)
+			}
+			continue
+		}
+		for _, ref := range branchUsage.cueRefs {
+			if !identifierPattern.MatchString(ref.name) {
+				continue
+			}
+			if _, exists := declaredCues[ref.name]; !exists {
+				ref.place.report("no cue named %q in this parallel block", ref.name)
+			}
+		}
 	}
 
 	for index, branch := range branches {
@@ -1032,7 +1117,7 @@ func isDurationBearing(step Step) bool {
 		return step.Play.Wait
 	}
 	if step.Layer != nil {
-		return step.Layer.Over > 0
+		return step.Layer.Over > 0 || step.Layer.Until != ""
 	}
 	return true
 }

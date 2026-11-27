@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"maps"
 	"slices"
@@ -22,9 +23,11 @@ import (
 var errAudienceLeft = fault.Sentinel("the audience left")
 
 type _Performance struct {
-	hands     _Hands
-	scenePlay film.ScenePlay
-	tell      func(film.Moment) error
+	hands           _Hands
+	scenePlay       film.ScenePlay
+	tell            func(film.Moment) error
+	activeParallels []*_ActiveParallel
+	parallel        *_ActiveParallel
 }
 
 func (stage *Stage) HurryScene(ctx context.Context, scenePlay film.ScenePlay) error {
@@ -50,6 +53,7 @@ func (stage *Stage) PlayScene(ctx context.Context, scenePlay film.ScenePlay, pic
 	played, err := stage.filmPerformance(ctx, scenePlay, picture, false)
 	if err == nil {
 		report, auditErr := stage.Audit()
+		report.Diagnostics = append(report.Diagnostics, played.Diagnostics...)
 		played.Diagnostics = report.Diagnostics
 		if auditErr != nil {
 			err = auditErr
@@ -110,33 +114,97 @@ func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film
 	return played, fault.Coalesce(filmErr, playErr, heldErr, releaseErr)
 }
 
+type _TellRequest struct {
+	moment film.Moment
+	ack    chan struct{}
+}
+
 func (stage *Stage) Perform(ctx context.Context, scenePlay film.ScenePlay) iter.Seq2[film.Moment, error] {
 	return func(yield func(film.Moment, error) bool) {
+		playCtx, cancelPlay := context.WithCancel(ctx)
+		tellCh := make(chan _TellRequest)
+		audienceLeft := make(chan struct{})
+		closeAudience := sync.OnceFunc(func() { close(audienceLeft) })
 		tell := func(moment film.Moment) error {
-			if !yield(moment, nil) {
+			ack := make(chan struct{})
+			select {
+			case tellCh <- _TellRequest{moment: moment, ack: ack}:
+			case <-audienceLeft:
 				return errAudienceLeft
 			}
-			return nil
+			select {
+			case <-ack:
+				return nil
+			case <-audienceLeft:
+				return errAudienceLeft
+			}
 		}
-		performance := &_Performance{hands: stage.handsFor(ctx), scenePlay: scenePlay, tell: tell}
-		err := performance.play()
-		if errors.Is(err, errAudienceLeft) {
+		var playErr error
+		go func() {
+			defer close(tellCh)
+			performance := &_Performance{hands: stage.handsFor(playCtx), scenePlay: scenePlay, tell: tell}
+			playErr = performance.play()
+		}()
+		left := false
+		defer func() {
+			closeAudience()
+			cancelPlay()
+			for range tellCh {
+			}
+		}()
+		for req := range tellCh {
+			if !yield(req.moment, nil) {
+				left = true
+				closeAudience()
+				cancelPlay()
+				break
+			}
+			close(req.ack)
+		}
+		for range tellCh {
+		}
+		if left || errors.Is(playErr, errAudienceLeft) {
 			return
 		}
-		if err := fault.Coalesce(err, stage.takePageError()); err != nil {
+		if err := fault.Coalesce(playErr, stage.takePageError()); err != nil {
 			yield(film.Moment{}, err)
 		}
 	}
 }
 
 func (performance *_Performance) play() error {
+	defer performance.cancelActiveParallels()
 	scenePlay := performance.scenePlay
 	var remainingBranches []_RemainingBranch
+	var preActivePlan *film.ParallelPlan
+	var preActiveElapsed time.Duration
 	if !scenePlay.FromLive {
 		if err := performance.setScene(); err != nil {
 			return err
 		}
-		if err := performance.hurryThrough(scenePlay.StepsBefore(scenePlay.From)); err != nil {
+		var activeLaunchPos film.Position
+		var activeLaunchStep *film.StepPlay
+		for stretchIndex, stretch := range scenePlay.Stretches {
+			if stretchIndex > scenePlay.From.Stretch {
+				break
+			}
+			for stepIndex := range stretch.Steps {
+				pos := film.Position{Stretch: stretchIndex, Step: stepIndex}
+				if !pos.Before(scenePlay.From) {
+					break
+				}
+				stepPlay := &stretch.Steps[stepIndex]
+				if stepPlay.Parallel != nil && scenePlay.From.Before(stepPlay.Parallel.JoinAt) {
+					activeLaunchPos = pos
+					activeLaunchStep = stepPlay
+				}
+			}
+		}
+		skipParallelId := 0
+		if activeLaunchStep != nil {
+			skipParallelId = activeLaunchStep.Parallel.Id
+		}
+		if err := performance.hurryThroughSkipping(scenePlay.StepsBefore(scenePlay.From), skipParallelId); err != nil {
 			return err
 		}
 		if scenePlay.From.Stretch > 0 || scenePlay.From.Step > 0 {
@@ -144,26 +212,58 @@ func (performance *_Performance) play() error {
 				return err
 			}
 		}
+		if activeLaunchStep != nil {
+			elapsed := scenePlay.PlannedTimeAt(scenePlay.From) + scenePlay.FromOffset - scenePlay.PlannedTimeAt(activeLaunchPos)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			var err error
+			remainingBranches, err = performance.seekBranches(activeLaunchStep.Branches, elapsed)
+			if err != nil {
+				return err
+			}
+			preActivePlan = activeLaunchStep.Parallel
+			preActiveElapsed = elapsed
+		}
 		if scenePlay.FromOffset > 0 {
 			if scenePlay.From.Stretch < len(scenePlay.Stretches) {
 				stretch := scenePlay.Stretches[scenePlay.From.Stretch]
 				if scenePlay.From.Step < len(stretch.Steps) {
-					var err error
-					remainingBranches, err = performance.seekCurrentStep(stretch.Steps[scenePlay.From.Step], scenePlay.FromOffset)
-					if err != nil {
+					current := stretch.Steps[scenePlay.From.Step]
+					if activeLaunchStep == nil {
+						var err error
+						remainingBranches, err = performance.seekCurrentStep(current, scenePlay.FromOffset)
+						if err != nil {
+							return err
+						}
+						if current.Parallel != nil {
+							preActivePlan = current.Parallel
+							preActiveElapsed = scenePlay.FromOffset
+						}
+					} else if current.Speaks && scenePlay.Captions.Burns() {
+						if _, err := performance.hands.stage.call("setCaption", scenePlay.Captions.Template, current.Caption); err != nil {
+							return err
+						}
+					}
+				} else if activeLaunchStep == nil {
+					if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
 						return err
 					}
-				} else if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
+				}
+			} else if activeLaunchStep == nil {
+				if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
 					return err
 				}
-			} else if err := performance.hands.stage.stepMainFrameClock(scenePlay.FromOffset); err != nil {
-				return err
 			}
 		}
 	}
 	sceneSetAt := performance.hands.clock.Now()
 	if err := performance.tell(film.Moment{Kind: film.SceneSet, At: sceneSetAt}); err != nil {
 		return err
+	}
+	if preActivePlan != nil && len(remainingBranches) > 0 {
+		performance.launchRemainingParallel(*preActivePlan, remainingBranches, sceneSetAt.Add(-preActiveElapsed))
+		remainingBranches = nil
 	}
 	endStretch := len(scenePlay.Stretches) - 1
 	if scenePlay.To != nil && scenePlay.To.Stretch < len(scenePlay.Stretches) {
@@ -502,8 +602,18 @@ func defaultOverlaysOf(loaded script.Script) []film.FoldedLayer {
 }
 
 func (performance *_Performance) hurryThrough(stepPlays []film.StepPlay) error {
+	return performance.hurryThroughSkipping(stepPlays, 0)
+}
+
+func (performance *_Performance) hurryThroughSkipping(stepPlays []film.StepPlay, skipParallelId int) error {
 	for _, stepPlay := range stepPlays {
 		stepPlay.Caption = ""
+		if stepPlay.Parallel != nil && skipParallelId != 0 && stepPlay.Parallel.Id == skipParallelId {
+			if err := performance.runSingleStep(stepPlay.Step, script.Hurried, false); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := performance.runStepPlay(stepPlay, script.Hurried); err != nil {
 			return err
 		}
@@ -529,6 +639,22 @@ type _RemainingBranch struct {
 	steps     []script.Step
 }
 
+func (performance *_Performance) seekBranches(branches []script.Branch, fromOffset time.Duration) ([]_RemainingBranch, error) {
+	var preActions []_ScheduledAction
+	var remainingBranches []_RemainingBranch
+	for _, branch := range branches {
+		actions, remaining := performance.splitStepsAtOffset(branch.Steps, fromOffset, true)
+		preActions = append(preActions, actions...)
+		if remaining != nil {
+			remainingBranches = append(remainingBranches, *remaining)
+		}
+	}
+	if err := performance.runPreActions(preActions, fromOffset); err != nil {
+		return nil, err
+	}
+	return remainingBranches, nil
+}
+
 func (performance *_Performance) seekCurrentStep(current film.StepPlay, fromOffset time.Duration) ([]_RemainingBranch, error) {
 	if current.Speaks && performance.scenePlay.Captions.Burns() {
 		if _, err := performance.hands.stage.call("setCaption", performance.scenePlay.Captions.Template, current.Caption); err != nil {
@@ -538,6 +664,10 @@ func (performance *_Performance) seekCurrentStep(current film.StepPlay, fromOffs
 	var preActions []_ScheduledAction
 	var remainingBranches []_RemainingBranch
 	if len(current.Branches) > 0 {
+		if current.Parallel != nil && (current.Step.Act() != nil || current.Step.Play != nil) {
+			actions, _ := performance.splitStepsAtOffset([]script.Step{current.Step}, fromOffset, false)
+			preActions = append(preActions, actions...)
+		}
 		for _, branch := range current.Branches {
 			actions, remaining := performance.splitStepsAtOffset(branch.Steps, fromOffset, true)
 			preActions = append(preActions, actions...)
@@ -552,6 +682,13 @@ func (performance *_Performance) seekCurrentStep(current film.StepPlay, fromOffs
 			remainingBranches = append(remainingBranches, *remaining)
 		}
 	}
+	if err := performance.runPreActions(preActions, fromOffset); err != nil {
+		return nil, err
+	}
+	return remainingBranches, nil
+}
+
+func (performance *_Performance) runPreActions(preActions []_ScheduledAction, fromOffset time.Duration) error {
 	slices.SortStableFunc(preActions, func(left _ScheduledAction, right _ScheduledAction) int {
 		return cmp.Compare(left.at, right.at)
 	})
@@ -559,20 +696,20 @@ func (performance *_Performance) seekCurrentStep(current film.StepPlay, fromOffs
 	for _, action := range preActions {
 		if delta := action.at - clockAt; delta > 0 {
 			if err := performance.hands.stage.stepMainFrameClock(delta); err != nil {
-				return nil, err
+				return err
 			}
 			clockAt = action.at
 		}
 		if err := action.run(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if delta := fromOffset - clockAt; delta > 0 {
 		if err := performance.hands.stage.stepMainFrameClock(delta); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return remainingBranches, nil
+	return nil
 }
 
 func (performance *_Performance) splitStepsAtOffset(steps []script.Step, fromOffset time.Duration, inBranch bool) ([]_ScheduledAction, *_RemainingBranch) {
@@ -728,6 +865,7 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	if err := performance.tell(film.Moment{Kind: film.StretchStarted, At: started, Position: from}); err != nil {
 		return false, err
 	}
+	performance.signalStretchCues(from.Stretch, started)
 
 	limit := len(stretch.Steps)
 	if toStep != nil && *toStep < limit {
@@ -792,16 +930,26 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 		if err := clock.SleepUntil(performance.hands.ctx, due); err != nil {
 			return false, err
 		}
+		if err := performance.joinParallelsAt(film.Position{Stretch: from.Stretch, Step: step}); err != nil {
+			return false, err
+		}
 		if err := performance.tell(film.Moment{Kind: film.StepStarted, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: step}}); err != nil {
 			return false, err
 		}
-		if err := performance.runStepPlay(stepPlay, script.InTime); err != nil {
+		if stepPlay.Parallel != nil {
+			if err := performance.runParallelLaunch(stepPlay, due); err != nil {
+				return false, err
+			}
+		} else if err := performance.runStepPlay(stepPlay, script.InTime); err != nil {
 			return false, err
 		}
 	}
 
 	if hasStop {
 		if err := clock.SleepUntil(performance.hands.ctx, started.Add(stopAt)); err != nil {
+			return false, err
+		}
+		if err := performance.finishParallelsAtStop(); err != nil {
 			return false, err
 		}
 		if err := performance.tell(film.Moment{Kind: film.StretchEnded, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: *toStep}}); err != nil {
@@ -820,6 +968,9 @@ func (performance *_Performance) playStretch(stretch film.Stretch, from film.Pos
 	if err := performance.hands.Rest(linger); err != nil {
 		return false, err
 	}
+	if err := performance.joinParallelsEndingAtStretch(from.Stretch); err != nil {
+		return false, err
+	}
 	if err := performance.tell(film.Moment{Kind: film.StretchEnded, At: clock.Now(), Position: film.Position{Stretch: from.Stretch, Step: len(stretch.Steps)}}); err != nil {
 		return false, err
 	}
@@ -832,10 +983,267 @@ func (performance *_Performance) runStepPlay(stepPlay film.StepPlay, pace script
 			return err
 		}
 	}
+	if stepPlay.Parallel != nil {
+		if err := performance.runSingleStep(stepPlay.Step, pace, false); err != nil {
+			return err
+		}
+		return performance.runBranches(stepPlay.Branches, pace)
+	}
 	if len(stepPlay.Branches) > 0 {
 		return performance.runBranches(stepPlay.Branches, pace)
 	}
 	return performance.runSingleStep(stepPlay.Step, pace, false)
+}
+
+type _CueLatch struct {
+	ready chan struct{}
+	once  sync.Once
+	at    time.Time
+}
+
+type _ActiveParallel struct {
+	plan          film.ParallelPlan
+	parallelStart time.Time
+	hasStop       bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
+
+	lock        sync.Mutex
+	running     int
+	mainWaiting bool
+	firstErr    error
+	anyStopped  bool
+	cues        map[string]*_CueLatch
+	tracker     _ActiveTracker
+}
+
+func (active *_ActiveParallel) parkWaiter() {
+	if active.tracker != nil {
+		active.tracker.AdjustActive(-1)
+	}
+}
+
+func (active *_ActiveParallel) unparkWaiter() {
+	if active.tracker != nil {
+		active.tracker.AdjustActive(1)
+	}
+}
+
+func (active *_ActiveParallel) signalStretch(stretchIndex int, started time.Time) {
+	for name, timing := range active.plan.Cues {
+		if !timing.Static && timing.Stretch == stretchIndex {
+			if latch := active.cues[name]; latch != nil {
+				latch.once.Do(func() {
+					latch.at = started.Add(timing.InStretch)
+					close(latch.ready)
+				})
+			}
+		}
+	}
+}
+
+func (active *_ActiveParallel) join() (bool, error) {
+	active.lock.Lock()
+	if active.running > 0 {
+		active.mainWaiting = true
+		if active.tracker != nil {
+			active.tracker.AdjustActive(-1)
+		}
+	}
+	active.lock.Unlock()
+	<-active.done
+	active.lock.Lock()
+	defer active.lock.Unlock()
+	return active.anyStopped, active.firstErr
+}
+
+func (active *_ActiveParallel) cancelAndJoin() {
+	active.cancel()
+	_, _ = active.join()
+}
+
+func (performance *_Performance) startActiveParallel(plan film.ParallelPlan, parallelStart time.Time, runners []func(child *_Performance) error) {
+	if len(runners) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(performance.hands.ctx)
+	cues := make(map[string]*_CueLatch, len(plan.Cues))
+	for name, timing := range plan.Cues {
+		latch := &_CueLatch{ready: make(chan struct{})}
+		if timing.Static {
+			latch.at = parallelStart.Add(timing.At)
+			close(latch.ready)
+		}
+		cues[name] = latch
+	}
+	tracker, _ := performance.hands.clock.(_ActiveTracker)
+	active := &_ActiveParallel{
+		plan:          plan,
+		parallelStart: parallelStart,
+		hasStop:       performance.hands.stopAt != nil,
+		ctx:           ctx,
+		cancel:        cancel,
+		done:          make(chan struct{}),
+		running:       len(runners),
+		cues:          cues,
+		tracker:       tracker,
+	}
+	if tracker != nil {
+		tracker.AdjustActive(len(runners))
+	}
+	baseHands := performance.hands
+	baseScenePlay := performance.scenePlay
+	baseTell := performance.tell
+	var waitGroup sync.WaitGroup
+	for _, run := range runners {
+		waitGroup.Add(1)
+		go func(run func(child *_Performance) error) {
+			defer waitGroup.Done()
+			var branchStopped bool
+			childHands := baseHands
+			childHands.ctx = ctx
+			childHands.stopped = &branchStopped
+			childPerformance := &_Performance{
+				hands:     childHands,
+				scenePlay: baseScenePlay,
+				tell:      baseTell,
+				parallel:  active,
+			}
+			err := run(childPerformance)
+			active.lock.Lock()
+			if err != nil && active.firstErr == nil {
+				active.firstErr = err
+				cancel()
+			}
+			if branchStopped {
+				active.anyStopped = true
+			}
+			active.running--
+			shouldRelease := active.running > 0 || !active.mainWaiting
+			if shouldRelease && active.tracker != nil {
+				active.tracker.AdjustActive(-1)
+			}
+			active.lock.Unlock()
+		}(run)
+	}
+	go func() {
+		waitGroup.Wait()
+		cancel()
+		close(active.done)
+	}()
+	performance.activeParallels = append(performance.activeParallels, active)
+}
+
+func (performance *_Performance) runParallelLaunch(stepPlay film.StepPlay, parallelStart time.Time) error {
+	if stepPlay.Speaks && performance.scenePlay.Captions.Burns() {
+		if _, err := performance.hands.stage.call("setCaption", performance.scenePlay.Captions.Template, stepPlay.Caption); err != nil {
+			return err
+		}
+	}
+	runners := make([]func(child *_Performance) error, len(stepPlay.Branches))
+	for index, branch := range stepPlay.Branches {
+		currentBranch := branch
+		runners[index] = func(child *_Performance) error {
+			for _, step := range currentBranch.Steps {
+				if child.hands.reachedStop() {
+					break
+				}
+				if err := child.runSingleStep(step, script.InTime, true); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	performance.startActiveParallel(*stepPlay.Parallel, parallelStart, runners)
+	if stepPlay.Step.Act() != nil || stepPlay.Step.Play != nil {
+		return performance.runSingleStep(stepPlay.Step, script.InTime, false)
+	}
+	return nil
+}
+
+func (performance *_Performance) launchRemainingParallel(plan film.ParallelPlan, branches []_RemainingBranch, parallelStart time.Time) {
+	runners := make([]func(child *_Performance) error, len(branches))
+	for index, branch := range branches {
+		currentBranch := branch
+		runners[index] = func(child *_Performance) error {
+			return child.runSingleRemainingBranch(currentBranch)
+		}
+	}
+	performance.startActiveParallel(plan, parallelStart, runners)
+}
+
+func (performance *_Performance) signalStretchCues(stretchIndex int, started time.Time) {
+	for _, active := range performance.activeParallels {
+		active.signalStretch(stretchIndex, started)
+	}
+}
+
+func (performance *_Performance) joinParallelsAt(position film.Position) error {
+	var remaining []*_ActiveParallel
+	var firstErr error
+	for _, active := range performance.activeParallels {
+		if !position.Before(active.plan.JoinAt) {
+			stopped, err := active.join()
+			if stopped {
+				performance.hands.markStopped()
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		remaining = append(remaining, active)
+	}
+	performance.activeParallels = remaining
+	return firstErr
+}
+
+func (performance *_Performance) joinParallelsEndingAtStretch(stretchIndex int) error {
+	var remaining []*_ActiveParallel
+	var firstErr error
+	for _, active := range performance.activeParallels {
+		if active.plan.JoinAt.Stretch <= stretchIndex {
+			stopped, err := active.join()
+			if stopped {
+				performance.hands.markStopped()
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		remaining = append(remaining, active)
+	}
+	performance.activeParallels = remaining
+	return firstErr
+}
+
+func (performance *_Performance) finishParallelsAtStop() error {
+	var firstErr error
+	for _, active := range performance.activeParallels {
+		if active.hasStop {
+			stopped, err := active.join()
+			if stopped {
+				performance.hands.markStopped()
+			}
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			active.cancelAndJoin()
+		}
+	}
+	performance.activeParallels = nil
+	return firstErr
+}
+
+func (performance *_Performance) cancelActiveParallels() {
+	for _, active := range performance.activeParallels {
+		active.cancelAndJoin()
+	}
+	performance.activeParallels = nil
 }
 
 func (performance *_Performance) runBranches(branches []script.Branch, pace script.Pace) error {
@@ -860,6 +1268,51 @@ func (performance *_Performance) runBranches(branches []script.Branch, pace scri
 	return performance.runConcurrentBranches(runners)
 }
 
+func (performance *_Performance) runSingleRemainingBranch(currentBranch _RemainingBranch) error {
+	if currentBranch.leadDelay > 0 {
+		if err := performance.hands.Rest(currentBranch.leadDelay); err != nil {
+			return err
+		}
+	}
+	if !performance.hands.reachedStop() && currentBranch.leadReady != nil {
+		if err := performance.hands.AwaitReady(currentBranch.leadReady); err != nil {
+			return err
+		}
+	}
+	if !performance.hands.reachedStop() && currentBranch.leadType != nil {
+		if currentBranch.leadType.sound != nil {
+			started := performance.hands.clock.Now()
+			since := currentBranch.leadType.after
+			for _, keystroke := range currentBranch.leadType.keystrokes {
+				at := started.Add(since)
+				if performance.hands.stopAt != nil && at.After(*performance.hands.stopAt) {
+					break
+				}
+				sounded := film.Moment{Kind: film.ActionSounded, At: at, SoundCue: *currentBranch.leadType.sound}
+				if err := performance.tell(sounded); err != nil {
+					return err
+				}
+				since += keystroke.Lasts
+			}
+		}
+		if err := performance.hands.Rest(currentBranch.leadType.after); err != nil {
+			return err
+		}
+		if err := performance.hands.Type(currentBranch.leadType.keystrokes); err != nil {
+			return err
+		}
+	}
+	for _, step := range currentBranch.steps {
+		if performance.hands.reachedStop() {
+			break
+		}
+		if err := performance.runSingleStep(step, script.InTime, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (performance *_Performance) runRemainingBranches(branches []_RemainingBranch) error {
 	if len(branches) == 0 {
 		return nil
@@ -868,48 +1321,7 @@ func (performance *_Performance) runRemainingBranches(branches []_RemainingBranc
 	for index, branch := range branches {
 		currentBranch := branch
 		runners[index] = func(child *_Performance) error {
-			if currentBranch.leadDelay > 0 {
-				if err := child.hands.Rest(currentBranch.leadDelay); err != nil {
-					return err
-				}
-			}
-			if !child.hands.reachedStop() && currentBranch.leadReady != nil {
-				if err := child.hands.AwaitReady(currentBranch.leadReady); err != nil {
-					return err
-				}
-			}
-			if !child.hands.reachedStop() && currentBranch.leadType != nil {
-				if currentBranch.leadType.sound != nil {
-					started := child.hands.clock.Now()
-					since := currentBranch.leadType.after
-					for _, keystroke := range currentBranch.leadType.keystrokes {
-						at := started.Add(since)
-						if child.hands.stopAt != nil && at.After(*child.hands.stopAt) {
-							break
-						}
-						sounded := film.Moment{Kind: film.ActionSounded, At: at, SoundCue: *currentBranch.leadType.sound}
-						if err := child.tell(sounded); err != nil {
-							return err
-						}
-						since += keystroke.Lasts
-					}
-				}
-				if err := child.hands.Rest(currentBranch.leadType.after); err != nil {
-					return err
-				}
-				if err := child.hands.Type(currentBranch.leadType.keystrokes); err != nil {
-					return err
-				}
-			}
-			for _, step := range currentBranch.steps {
-				if child.hands.reachedStop() {
-					break
-				}
-				if err := child.runSingleStep(step, script.InTime, true); err != nil {
-					return err
-				}
-			}
-			return nil
+			return child.runSingleRemainingBranch(currentBranch)
 		}
 	}
 	return performance.runConcurrentBranches(runners)
@@ -1010,6 +1422,42 @@ func (performance *_Performance) runConcurrentBranches(runners []func(child *_Pe
 	return firstErr
 }
 
+func (performance *_Performance) waitForCueLatch(latch *_CueLatch) (time.Time, bool, error) {
+	select {
+	case <-latch.ready:
+		return latch.at, true, nil
+	default:
+	}
+	if performance.parallel != nil {
+		performance.parallel.parkWaiter()
+		defer performance.parallel.unparkWaiter()
+	}
+	if performance.hands.stopAt == nil {
+		select {
+		case <-latch.ready:
+			return latch.at, true, nil
+		case <-performance.hands.ctx.Done():
+			return time.Time{}, false, performance.hands.ctx.Err()
+		}
+	}
+	stopCtx, cancelStop := context.WithCancel(performance.hands.ctx)
+	defer cancelStop()
+	stopReached := make(chan struct{})
+	go func() {
+		defer close(stopReached)
+		_ = performance.hands.clock.SleepUntil(stopCtx, *performance.hands.stopAt)
+	}()
+	select {
+	case <-latch.ready:
+		return latch.at, true, nil
+	case <-stopReached:
+		performance.hands.markStopped()
+		return time.Time{}, false, nil
+	case <-performance.hands.ctx.Done():
+		return time.Time{}, false, performance.hands.ctx.Err()
+	}
+}
+
 func (performance *_Performance) runSingleStep(step script.Step, pace script.Pace, inBranch bool) error {
 	if pace == script.InTime && performance.hands.reachedStop() {
 		return nil
@@ -1017,6 +1465,81 @@ func (performance *_Performance) runSingleStep(step script.Step, pace script.Pac
 	switch {
 	case step.Anchor != nil:
 		return nil
+	case step.Wait != nil && step.ResolvedWait() != nil && step.ResolvedWait().Cue != "":
+		wait := step.ResolvedWait()
+		if pace == script.Hurried {
+			if wait.Ready != nil {
+				return performance.hands.AwaitReady(wait.Ready)
+			}
+			return nil
+		}
+		if performance.parallel != nil {
+			if latch := performance.parallel.cues[wait.Cue]; latch != nil {
+				deadline, ok, err := performance.waitForCueLatch(latch)
+				if err != nil || !ok {
+					return err
+				}
+				now := performance.hands.clock.Now()
+				if now.After(deadline) {
+					if !wait.BoundCue() {
+						overrun := film.Moment{
+							Kind: film.DiagnosticNoted,
+							At:   now,
+							Diagnostic: film.Diagnostic{
+								Severity: "warning",
+								Code:     "cue-overrun",
+								Detail:   fmt.Sprintf("wait for cue %q arrived %s after cue", wait.Cue, now.Sub(deadline)),
+							},
+						}
+						if err := performance.tell(overrun); err != nil {
+							return err
+						}
+					}
+				} else if deadline.After(now) {
+					if err := performance.hands.Rest(deadline.Sub(now)); err != nil {
+						return err
+					}
+				}
+				if !performance.hands.reachedStop() && wait.Ready != nil {
+					return performance.hands.AwaitReady(wait.Ready)
+				}
+				return nil
+			}
+		}
+		return step.Act().PerformWith(performance.hands, pace)
+	case step.Layer != nil && step.Layer.Until != "":
+		update := *step.Layer
+		if pace == script.Hurried {
+			return performance.hands.UpdateLayer(update, 0)
+		}
+		var remaining time.Duration
+		if performance.parallel != nil {
+			if latch := performance.parallel.cues[update.Until]; latch != nil {
+				deadline, ok, err := performance.waitForCueLatch(latch)
+				if err != nil || !ok {
+					return err
+				}
+				now := performance.hands.clock.Now()
+				remaining = deadline.Sub(now)
+				if remaining < 0 {
+					overrun := film.Moment{
+						Kind: film.DiagnosticNoted,
+						At:   now,
+						Diagnostic: film.Diagnostic{
+							Severity: "warning",
+							Code:     "cue-overrun",
+							Layer:    update.Name,
+							Detail:   fmt.Sprintf("layer %q until cue %q arrived %s after cue", update.Name, update.Until, now.Sub(deadline)),
+						},
+					}
+					if err := performance.tell(overrun); err != nil {
+						return err
+					}
+					remaining = 0
+				}
+			}
+		}
+		return performance.hands.UpdateLayer(update, remaining)
 	case step.Play != nil:
 		if pace == script.InTime {
 			now := performance.hands.clock.Now()

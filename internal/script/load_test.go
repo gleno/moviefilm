@@ -479,3 +479,85 @@ func TestReadStepValidatesBuiltinPointerWithoutShortCircuitingScenePointerOverri
 		}
 	}
 }
+
+func TestReadSayExtractsCueMarksWithoutSplittingOrAlteringSpokenText(test *testing.T) {
+	plain, err := ReadSay("First the input enters, then it locks in.")
+	if err != nil {
+		test.Fatal(err)
+	}
+	cued, err := ReadSay("First <@a> the input enters, <@b> then it locks in.")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(cued.Parts) != 1 {
+		test.Fatalf("got %d parts, want 1", len(cued.Parts))
+	}
+	if cued.Parts[0].Text != plain.Parts[0].Text || cued.Text() != plain.Text() {
+		test.Fatalf("spoken text = %q, want %q", cued.Parts[0].Text, plain.Parts[0].Text)
+	}
+	wantCues := []CueMark{{Name: "a", Offset: 5}, {Name: "b", Offset: 23}}
+	if !slices.Equal(cued.Parts[0].CueMarks, wantCues) {
+		test.Fatalf("cue marks = %+v, want %+v", cued.Parts[0].CueMarks, wantCues)
+	}
+
+	bounded, err := ReadSay("<@start> Hello world <@end>")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(bounded.Parts) != 1 || bounded.Parts[0].Text != "Hello world" {
+		test.Fatalf("bounded parts = %+v", bounded.Parts)
+	}
+	wantBounded := []CueMark{{Name: "start", Offset: 0}, {Name: "end", Offset: 11}}
+	if !slices.Equal(bounded.Parts[0].CueMarks, wantBounded) {
+		test.Fatalf("bounded cues = %+v, want %+v", bounded.Parts[0].CueMarks, wantBounded)
+	}
+
+	mixed, err := ReadSay("Watch <bang:0.5:wait> and <@after> there <bang> it is <@tail>")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(mixed.Parts) != 2 {
+		test.Fatalf("mixed parts = %d, want 2", len(mixed.Parts))
+	}
+	if mixed.Parts[0].Text != "Watch" || len(mixed.Parts[0].CueMarks) != 0 {
+		test.Fatalf("mixed part 0 = %+v", mixed.Parts[0])
+	}
+	if mixed.Parts[1].Text != "and there it is" {
+		test.Fatalf("mixed part 1 text = %q", mixed.Parts[1].Text)
+	}
+	wantMixedCues := []CueMark{{Name: "after", Offset: 3}, {Name: "tail", Offset: 15}}
+	if !slices.Equal(mixed.Parts[1].CueMarks, wantMixedCues) {
+		test.Fatalf("mixed part 1 cues = %+v, want %+v", mixed.Parts[1].CueMarks, wantMixedCues)
+	}
+
+	trailingAfterWait, err := ReadSay("Watch <bang:wait> <@after>")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if len(trailingAfterWait.Parts) != 2 || len(trailingAfterWait.Parts[1].CueMarks) != 1 || trailingAfterWait.Parts[1].CueMarks[0] != (CueMark{Name: "after", Offset: 0}) {
+		test.Fatalf("trailing cue after waited sound = %+v", trailingAfterWait.Parts)
+	}
+
+	for _, invalid := range []string{
+		"Bad <@> cue.",
+		"Bad <@1bad> cue.",
+		"Bad <@a:b> cue.",
+		"Bad <@two words> cue.",
+	} {
+		if _, err := ReadSay(invalid); err == nil {
+			test.Errorf("ReadSay(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
+func TestReadStepRejectsCueAndUntilInLiveAct(test *testing.T) {
+	loaded := mustLoadScript(test, minimalScript)
+	for _, invalid := range []string{
+		`{wait: {cue: hit}}`,
+		`{layer: {name: main, state: detail, until: hit}}`,
+	} {
+		if _, err := loaded.ReadStep(test.Context(), invalid); err == nil {
+			test.Errorf("ReadStep(%s) succeeded, want error", invalid)
+		}
+	}
+}

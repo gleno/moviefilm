@@ -359,6 +359,42 @@ func (step Step) InTimeWith(lettersSaidAt []time.Duration) Step {
 	return step
 }
 
+func (step Step) BindStaticCueWait(duration time.Duration) Step {
+	if step.resolvedWait == nil {
+		return step
+	}
+	wait := *step.resolvedWait
+	wait.Duration = Duration(duration)
+	wait.boundCue = true
+	step.resolvedWait = &wait
+	step.act = wait
+	return step
+}
+
+func (step Step) BindDynamicCueWait() Step {
+	if step.resolvedWait == nil {
+		return step
+	}
+	wait := *step.resolvedWait
+	wait.Duration = 0
+	wait.boundCue = false
+	step.resolvedWait = &wait
+	step.act = wait
+	return step
+}
+
+func (step Step) BindLayerOver(over time.Duration) Step {
+	if step.Layer == nil {
+		return step
+	}
+	update := *step.Layer
+	update.Over = Duration(over)
+	update.Until = ""
+	step.Layer = &update
+	step.act = UpdateLayerAct{Update: update}
+	return step
+}
+
 type Branch struct {
 	Step
 	Steps []Step `json:"steps"`
@@ -371,6 +407,7 @@ type LayerUpdate struct {
 	Arguments map[string]any `json:"args"`
 	At        string         `json:"at"`
 	Over      Duration       `json:"over"`
+	Until     string         `json:"until"`
 }
 
 type PlayCue struct {

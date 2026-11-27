@@ -22,6 +22,11 @@ type SoundMark struct {
 	Offset int
 }
 
+type CueMark struct {
+	Name   string
+	Offset int
+}
+
 type Said struct {
 	Parts []SaidPart
 }
@@ -29,6 +34,7 @@ type Said struct {
 type SaidPart struct {
 	Text       string
 	SoundMarks []SoundMark
+	CueMarks   []CueMark
 }
 
 const (
@@ -37,16 +43,27 @@ const (
 )
 
 var (
-	writtenSoundMark = regexp.MustCompile(`<(` + soundName + `(?::[A-Za-z0-9.]+)*)>`)
-	wholeSoundName   = regexp.MustCompile(`^` + soundName + `$`)
+	writtenInlineMark = regexp.MustCompile(`<(@[^>]*|` + soundName + `(?::[A-Za-z0-9.]+)*)>`)
+	wholeSoundName    = regexp.MustCompile(`^` + soundName + `$`)
 )
 
 func ReadSay(say string) (Said, error) {
 	var said Said
 	var part SaidPart
 	read := 0
-	for _, mark := range writtenSoundMark.FindAllStringSubmatchIndex(say, -1) {
-		soundCue, err := ReadSoundCue(say[mark[2]:mark[3]])
+	for _, mark := range writtenInlineMark.FindAllStringSubmatchIndex(say, -1) {
+		inner := say[mark[2]:mark[3]]
+		if strings.HasPrefix(inner, "@") {
+			name := inner[1:]
+			if !identifierPattern.MatchString(name) {
+				return Said{}, fmt.Errorf("%s: cue name %q must start with a letter and use only letters, digits, - and _", say[mark[0]:mark[1]], name)
+			}
+			part.Text = continueSpokenText(part.Text, say[read:mark[0]])
+			part.CueMarks = append(part.CueMarks, CueMark{Name: name, Offset: utf8.RuneCountInString(part.Text)})
+			read = mark[1]
+			continue
+		}
+		soundCue, err := ReadSoundCue(inner)
 		if err != nil {
 			return Said{}, fmt.Errorf("%s: %w", say[mark[0]:mark[1]], err)
 		}
@@ -59,7 +76,7 @@ func ReadSay(say string) (Said, error) {
 		}
 	}
 	part.Text = continueSpokenText(part.Text, say[read:])
-	if len(said.Parts) == 0 || part.Text != "" || len(part.SoundMarks) > 0 {
+	if len(said.Parts) == 0 || part.Text != "" || len(part.SoundMarks) > 0 || len(part.CueMarks) > 0 {
 		said.Parts = append(said.Parts, part)
 	}
 	return said, nil

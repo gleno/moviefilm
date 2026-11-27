@@ -106,6 +106,19 @@ type Stretch struct {
 	Steps  []StepPlay
 }
 
+type CueTiming struct {
+	At        time.Duration
+	Static    bool
+	Stretch   int
+	InStretch time.Duration
+}
+
+type ParallelPlan struct {
+	Id     int
+	Cues   map[string]CueTiming
+	JoinAt Position
+}
+
 type StepPlay struct {
 	At        time.Duration
 	Continues bool
@@ -115,6 +128,7 @@ type StepPlay struct {
 	Instant   bool
 	Step      script.Step
 	Branches  []script.Branch
+	Parallel  *ParallelPlan
 }
 
 type TemplateChange struct {
@@ -130,13 +144,15 @@ const (
 	StretchEnded
 	StepStarted
 	ActionSounded
+	DiagnosticNoted
 )
 
 type Moment struct {
-	Kind     MomentKind
-	At       time.Time
-	Position Position
-	SoundCue script.SoundCue
+	Kind       MomentKind
+	At         time.Time
+	Position   Position
+	SoundCue   script.SoundCue
+	Diagnostic Diagnostic
 }
 
 type Played struct {
@@ -168,5 +184,7 @@ func (played *Played) Note(moment Moment, rolled time.Time) {
 		played.StretchEnds[moment.Position.Stretch] = sinceRolled
 	case ActionSounded:
 		played.ActionSounds = append(played.ActionSounds, ActionSound{SoundCue: moment.SoundCue, At: sinceRolled})
+	case DiagnosticNoted:
+		played.Diagnostics = append(played.Diagnostics, moment.Diagnostic)
 	}
 }

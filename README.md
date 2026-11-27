@@ -114,12 +114,25 @@ moviefilm:
                 - key: Enter
         - anchor: objective
         - parallel:
-            - say: "The tool turns it <bang:0.5:wait> into a hypothesis."
+            - steps:                              # speaking branch may have multiple says, waits, and <@name> cues
+                - say: "The tool turns it <bang:0.5:wait> into a <@box> hypothesis."
+                - wait: 300ms
+                - say: "It asks at least <@note> three questions of substance."
             - steps:
-                - layer: {name: pointer, at: "app [data-testid=box-objective]", over: 500ms}
-                - wait: {duration: 1s, ready: "[data-testid=box-objective]"}
+                - wait: {cue: box}                # blocks until <@box> in this parallel block
+                - layer: {name: pointer, at: "app [data-testid=box-objective]", until: note} # over = time until <@note>
                 - layer: {name: pointer, show: false}
-        - layer: {name: note, show: true}
-        - say: "It asks at least three questions of substance."
+            - steps:
+                - wait: {cue: note}
+                - layer: {name: note, show: true}
         - wait: 2s
 ```
+
+## Speech Cues
+
+Inside a `parallel` block, place `<@name>` cue markers in `say` text to synchronize sibling branches with speech alignment (`Spoken.CharacterStarts`). Cue markers are stripped before TTS synthesis and captions, scoped to their enclosing `parallel` block, and re-timed automatically when narration is re-voiced or rehearsed.
+
+- `wait: {cue: <name>}` blocks a sibling branch until `<@name>` fires (mutually exclusive with `duration`; may combine with `ready`).
+- `layer: {..., until: <name>}` sets `over` automatically to the time remaining until `<@name>` (mutually exclusive with `over`).
+- A speaking branch inside `parallel` may contain multiple `say` steps, `wait` steps, `<sound:wait>` splits, and instant steps while sibling branches run concurrently across the full block.
+- Known-duration sibling steps that overrun a cue fail at plan time; after a dynamic `ready` wait, runtime overruns clamp to `0` and emit a `cue-overrun` warning diagnostic (failing under `--strict`).

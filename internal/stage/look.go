@@ -63,8 +63,12 @@ func (report AuditReport) HardError() error {
 func (report AuditReport) WarningError() error {
 	var messages []string
 	for _, diagnostic := range report.Diagnostics {
-		if diagnostic.Severity == "warn" {
-			messages = append(messages, diagnostic.Code+" ("+diagnostic.Layer+"): "+diagnostic.Detail)
+		if diagnostic.Severity == "warn" || diagnostic.Severity == "warning" {
+			if diagnostic.Layer != "" {
+				messages = append(messages, diagnostic.Code+" ("+diagnostic.Layer+"): "+diagnostic.Detail)
+			} else {
+				messages = append(messages, diagnostic.Code+": "+diagnostic.Detail)
+			}
 		}
 	}
 	for _, consoleErr := range report.ConsoleErrors {
@@ -177,6 +181,7 @@ func (stage *Stage) CaptureVirtualRange(ctx context.Context, plannedRange film.P
 		}
 	}
 	var sampled []film.Frame
+	var runtimeDiagnostics []film.Diagnostic
 	var sceneOffset time.Duration
 	var nextSample time.Duration
 	var before film.FilmedScene
@@ -196,10 +201,12 @@ func (stage *Stage) CaptureVirtualRange(ctx context.Context, plannedRange film.P
 		if err := fault.Coalesce(err, dropErr); err != nil {
 			return nil, AuditReport{}, err
 		}
+		runtimeDiagnostics = append(runtimeDiagnostics, played.Diagnostics...)
 		sceneOffset += played.Length
 		before = film.FilmedScene{PlannedScene: plannedScene, Played: played}
 	}
 	report, err := stage.Audit()
+	report.Diagnostics = append(report.Diagnostics, runtimeDiagnostics...)
 	return sampled, report, err
 }
 
@@ -244,7 +251,7 @@ func (stage *Stage) CaptureVirtualPoint(ctx context.Context, hurryScenes []film.
 	target.IncludeAtStop = true
 	var shot []byte
 	var report AuditReport
-	_, err := stage.filmPerformanceWhileHeld(ctx, target, nil, true, func() error {
+	played, err := stage.filmPerformanceWhileHeld(ctx, target, nil, true, func() error {
 		var captureErr error
 		shot, report, captureErr = stage.shotWithAuditNow()
 		return captureErr
@@ -252,6 +259,7 @@ func (stage *Stage) CaptureVirtualPoint(ctx context.Context, hurryScenes []film.
 	if err != nil {
 		return nil, AuditReport{}, err
 	}
+	report.Diagnostics = append(report.Diagnostics, played.Diagnostics...)
 	return shot, report, nil
 }
 

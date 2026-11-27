@@ -1,6 +1,8 @@
 package script
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -566,29 +568,217 @@ func TestCrossSceneOverlayPopoverAndInheritedAtTargetsAreValidated(test *testing
 	})
 }
 
-func TestParallelRejectsMultiStepSpeakingBranches(test *testing.T) {
-	waitThenSay := strings.Replace(minimalScript,
+func TestParallelAllowsMultiStepSpeakingBranchesAndValidatesSpeechCues(test *testing.T) {
+	multiStepSpeaking := strings.Replace(minimalScript,
 		`- say: "The official types the idea <bang> in plain words."`,
-		"- steps:\n                - wait: 1s\n                - say: \"Hi.\"",
+		"- steps:\n                - wait: 200ms\n                - say: \"First <@in> line.\"\n                - say: \"Second <@out> line.\"",
 		1,
 	)
-	if _, err := loadScript(test, waitThenSay); err == nil || !strings.Contains(err.Error(), "single say step") {
-		test.Fatalf("wait then say in parallel error = %v, want single say step error", err)
+	multiStepSpeaking = strings.Replace(multiStepSpeaking,
+		`- type: {text: "hello", aloud: true, sound: tap:0.4}`,
+		`- type: {text: "hello", sound: tap:0.4}`,
+		1,
+	)
+	mustLoadScript(test, multiStepSpeaking)
+
+	validCues := `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+
+templates:
+  slide:
+    jsx: mfs/slide.tsx
+    states: [title, detail, done]
+  note:
+    jsx: mfs/slide.tsx
+    states: [a, b]
+
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers:
+        - name: main
+          template: slide
+          state: title
+        - name: side
+          template: note
+          state: a
+          show: false
+      steps:
+        - parallel:
+            - steps:
+                - say: "First <@in> the input enters, <@mid> then it locks in."
+                - wait: 300ms
+                - say: "Finally <@out> we finish."
+            - steps:
+                - wait: {cue: in}
+                - layer: {name: main, state: detail, until: mid}
+                - layer: {name: main, state: done, until: out}
+            - steps:
+                - wait: {cue: in}
+                - layer: {name: side, show: true}
+                - wait: {cue: out}
+                - layer: {name: side, show: false}
+        - parallel:
+            - say: "Second block reuses <@in> and <@out>."
+            - steps:
+                - wait: {cue: in}
+                - layer: {name: side, show: true, until: out}
+`
+	loaded := mustLoadScript(test, validCues)
+	firstParallel := loaded.Moviefilm.Scenes[0].Steps[0].Parallel
+	if firstParallel[1].Steps[0].ResolvedWait().Cue != "in" {
+		test.Fatalf("wait cue = %q, want in", firstParallel[1].Steps[0].ResolvedWait().Cue)
+	}
+	if firstParallel[1].Steps[1].Layer.Until != "mid" {
+		test.Fatalf("layer until = %q, want mid", firstParallel[1].Steps[1].Layer.Until)
+	}
+	if !isDurationBearing(firstParallel[1].Steps[0]) || !isDurationBearing(firstParallel[1].Steps[1]) {
+		test.Fatalf("wait.cue and layer.until must be duration-bearing")
 	}
 
-	twoSays := strings.Replace(minimalScript,
-		`- say: "The official types the idea <bang> in plain words."`,
-		"- steps:\n                - say: \"One.\"\n                - say: \"Two.\"",
-		1,
-	)
-	if _, err := loadScript(test, twoSays); err == nil || !strings.Contains(err.Error(), "single say step") {
-		test.Fatalf("two says in parallel error = %v, want single say step error", err)
+	invalidCases := []struct {
+		name      string
+		stepsYaml string
+		wantError string
+	}{
+		{
+			name:      "top-level cue marker",
+			stepsYaml: `        - say: "Outside <@bad> parallel."`,
+			wantError: "can only be used inside parallel",
+		},
+		{
+			name:      "top-level wait cue",
+			stepsYaml: `        - wait: {cue: a}`,
+			wantError: "wait cue can only be used inside parallel",
+		},
+		{
+			name:      "top-level layer until",
+			stepsYaml: `        - layer: {name: main, state: detail, until: a}`,
+			wantError: "layer until can only be used inside parallel",
+		},
+		{
+			name: "duplicate cue in same say",
+			stepsYaml: `        - parallel:
+            - say: "Double <@hit> and <@hit>."
+            - wait: {cue: hit}`,
+			wantError: `duplicate cue "hit"`,
+		},
+		{
+			name: "duplicate cue across says in same parallel",
+			stepsYaml: `        - parallel:
+            - steps:
+                - say: "First <@hit>."
+                - say: "Second <@hit>."
+            - wait: {cue: hit}`,
+			wantError: `duplicate cue "hit"`,
+		},
+		{
+			name: "unresolved cue reference",
+			stepsYaml: `        - parallel:
+            - say: "Only <@a> here."
+            - wait: {cue: missing}`,
+			wantError: `no cue named "missing"`,
+		},
+		{
+			name: "cross-block cue reference",
+			stepsYaml: `        - parallel:
+            - say: "Declares <@first>."
+            - wait: {cue: first}
+        - parallel:
+            - say: "Declares <@second>."
+            - wait: {cue: first}`,
+			wantError: `no cue named "first"`,
+		},
+		{
+			name: "speaking branch references cue",
+			stepsYaml: `        - parallel:
+            - steps:
+                - say: "Has <@a>."
+                - wait: {cue: a}
+            - wait: {cue: a}`,
+			wantError: `cannot be referenced inside the speaking branch`,
+		},
+		{
+			name: "wait sets both cue and duration",
+			stepsYaml: `        - parallel:
+            - say: "Has <@a>."
+            - wait: {cue: a, duration: 500ms}`,
+			wantError: "cannot set both cue and duration",
+		},
+		{
+			name: "layer sets both over and until",
+			stepsYaml: `        - parallel:
+            - say: "Has <@a>."
+            - layer: {name: main, state: detail, over: 400ms, until: a}`,
+			wantError: "cannot set both over and until",
+		},
+		{
+			name: "malformed cue marker in say",
+			stepsYaml: `        - parallel:
+            - say: "Broken <@1bad> marker."
+            - layer: {name: main, state: detail}`,
+			wantError: "must start with a letter",
+		},
+		{
+			name: "type aloud after layer until",
+			stepsYaml: `        - parallel:
+            - say: "Has <@a> words."
+            - steps:
+                - layer: {name: main, state: detail, until: a}
+                - type: {text: "hi", aloud: true}`,
+			wantError: "first duration-bearing step",
+		},
 	}
 
-	singleSayInSteps := strings.Replace(minimalScript,
-		`- say: "The official types the idea <bang> in plain words."`,
-		"- steps:\n                - say: \"The official types the idea <bang> in plain words.\"",
-		1,
-	)
-	mustLoadScript(test, singleSayInSteps)
+	base := `
+voices:
+  narrator: {provider: silent, model: none, id: none, default: true}
+
+templates:
+  slide:
+    jsx: mfs/slide.tsx
+    states: [title, detail]
+
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers:
+        - name: main
+          template: slide
+          state: title
+        - name: app
+          browser: {url: "http://localhost:8080"}
+      steps:
+__STEPS__
+`
+	for _, tc := range invalidCases {
+		test.Run(tc.name, func(sub *testing.T) {
+			_, err := loadScript(sub, strings.Replace(base, "__STEPS__", tc.stepsYaml, 1))
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				sub.Fatalf("error = %v, want substring %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestReadmeScriptSnippetPassesValidation(test *testing.T) {
+	readmeBytes, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		test.Fatal(err)
+	}
+	readme := string(readmeBytes)
+	_, afterStart, found := strings.Cut(readme, "```yaml\n")
+	if !found {
+		test.Fatal("README.md has no yaml script block")
+	}
+	snippet, _, found := strings.Cut(afterStart, "\n```")
+	if !found {
+		test.Fatal("README.md yaml script block is unclosed")
+	}
+	mustLoadScript(test, snippet)
 }

@@ -67,6 +67,9 @@ type UpdateLayerAct struct {
 }
 
 func (updateLayer UpdateLayerAct) Length() (time.Duration, bool) {
+	if updateLayer.Update.Until != "" {
+		return 0, false
+	}
 	return time.Duration(updateLayer.Update.Over), true
 }
 
@@ -237,11 +240,22 @@ func (scrollTo ScrollTo) PerformWith(hands Hands, _ Pace) error {
 
 type Wait struct {
 	Duration Duration         `json:"duration"`
+	Cue      string           `json:"cue"`
 	Ready    *jaml.Expression `json:"ready"`
+
+	boundCue bool
 }
 
+func (wait Wait) BoundCue() bool { return wait.boundCue }
+
 func (wait Wait) Length() (time.Duration, bool) {
-	return time.Duration(wait.Duration), wait.Ready == nil
+	if wait.Ready != nil {
+		return time.Duration(wait.Duration), false
+	}
+	if wait.Cue != "" && !wait.boundCue {
+		return 0, false
+	}
+	return time.Duration(wait.Duration), true
 }
 
 func (Wait) SoundsAt() []time.Duration { return nil }

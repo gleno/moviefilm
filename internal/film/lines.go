@@ -11,20 +11,27 @@ import (
 )
 
 type _Line struct {
-	place       string
-	say         speech.Say
-	soundMarks  []script.SoundMark
-	linger      time.Duration
-	instant     bool
-	splitsAfter bool
-	stepPlay    StepPlay
+	place            string
+	say              speech.Say
+	soundMarks       []script.SoundMark
+	cueMarks         []script.CueMark
+	linger           time.Duration
+	instant          bool
+	splitsBefore     bool
+	splitsAfter      bool
+	parallelId       int
+	parallelPlace    string
+	parallelBranches []script.Branch
+	parallelFastPath bool
+	stepPlay         StepPlay
 }
 
 type _LineReader struct {
-	script script.Script
+	script         script.Script
+	nextParallelId int
 }
 
-func (lineReader _LineReader) readScene(scene script.Scene) ([]_Line, error) {
+func (lineReader *_LineReader) readScene(scene script.Scene) ([]_Line, error) {
 	if len(scene.Steps) == 0 {
 		return []_Line{{place: "steps", stepPlay: StepPlay{Instant: true}}}, nil
 	}
@@ -39,7 +46,7 @@ func (lineReader _LineReader) readScene(scene script.Scene) ([]_Line, error) {
 	return lines, nil
 }
 
-func (lineReader _LineReader) readStep(place string, step script.Step) ([]_Line, error) {
+func (lineReader *_LineReader) readStep(place string, step script.Step) ([]_Line, error) {
 	switch {
 	case step.Anchor != nil:
 		return []_Line{{
@@ -49,7 +56,7 @@ func (lineReader _LineReader) readStep(place string, step script.Step) ([]_Line,
 		}}, nil
 
 	case step.Layer != nil:
-		isInstant := step.Layer.Over == 0
+		isInstant := step.Layer.Over == 0 && step.Layer.Until == ""
 		return []_Line{{
 			place:    place,
 			instant:  isInstant,
@@ -98,16 +105,13 @@ func (lineReader _LineReader) readStep(place string, step script.Step) ([]_Line,
 	}
 }
 
-func (lineReader _LineReader) readParallel(place string, step script.Step) ([]_Line, error) {
+func (lineReader *_LineReader) readParallel(place string, step script.Step) ([]_Line, error) {
 	var speakingBranch *script.Branch
 	var otherBranches []script.Branch
 	for branchIndex, branch := range step.Parallel {
 		if branchSpeaks(branch) {
 			if speakingBranch != nil {
 				return nil, fault.Errorf("%s.parallel[%d]: at most one branch in parallel may speak", place, branchIndex)
-			}
-			if len(branch.Steps) != 1 || branch.Steps[0].Say == nil {
-				return nil, fault.Errorf("%s.parallel[%d]: a speaking branch in parallel must contain only a single say step", place, branchIndex)
 			}
 			copyBranch := branch
 			speakingBranch = &copyBranch
@@ -122,16 +126,40 @@ func (lineReader _LineReader) readParallel(place string, step script.Step) ([]_L
 			stepPlay:    StepPlay{Step: step, Branches: otherBranches},
 		}}, nil
 	}
-	sayLines, err := lineReader.linesOfSay(place, *speakingBranch.Steps[0].Say, otherBranches)
-	if err != nil {
-		return nil, err
+	var speakingLines []_Line
+	for stepIndex, child := range speakingBranch.Steps {
+		childLines, err := lineReader.readStep(fmt.Sprintf("%s.speaking[%d]", place, stepIndex), child)
+		if err != nil {
+			return nil, err
+		}
+		speakingLines = append(speakingLines, childLines...)
 	}
-	if !allBranchesKnown(otherBranches) && len(sayLines) > 0 {
-		last := &sayLines[len(sayLines)-1]
-		last.say.SplitsAfter = true
+	if len(speakingLines) == 0 {
+		return nil, nil
+	}
+	lineReader.nextParallelId++
+	parallelId := lineReader.nextParallelId
+	fastPath := len(speakingBranch.Steps) == 1 &&
+		speakingBranch.Steps[0].Say != nil &&
+		len(speakingLines) == 1 &&
+		!speakingLines[0].splitsAfter &&
+		allBranchesStaticallyTimed(otherBranches)
+	for index := range speakingLines {
+		speakingLines[index].parallelId = parallelId
+		speakingLines[index].parallelPlace = place
+	}
+	speakingLines[0].parallelBranches = otherBranches
+	speakingLines[0].parallelFastPath = fastPath
+	speakingLines[0].stepPlay.Branches = otherBranches
+	if !fastPath {
+		speakingLines[0].splitsBefore = true
+		last := &speakingLines[len(speakingLines)-1]
 		last.splitsAfter = true
+		if last.say.Text != "" {
+			last.say.SplitsAfter = true
+		}
 	}
-	return sayLines, nil
+	return speakingLines, nil
 }
 
 func branchSpeaks(branch script.Branch) bool {
@@ -143,20 +171,21 @@ func branchSpeaks(branch script.Branch) bool {
 	return false
 }
 
-func allBranchesKnown(branches []script.Branch) bool {
+func allBranchesStaticallyTimed(branches []script.Branch) bool {
 	for _, branch := range branches {
 		for _, step := range branch.Steps {
-			if step.Act() != nil {
-				if _, isKnown := step.Act().Length(); !isKnown {
-					return false
-				}
+			if wait := step.ResolvedWait(); wait != nil && wait.Ready != nil {
+				return false
+			}
+			if open := step.ResolvedOpen(); open != nil && open.Ready != nil {
+				return false
 			}
 		}
 	}
 	return true
 }
 
-func (lineReader _LineReader) linesOfSay(place string, sayStep script.SayStep, branches []script.Branch) ([]_Line, error) {
+func (lineReader *_LineReader) linesOfSay(place string, sayStep script.SayStep, branches []script.Branch) ([]_Line, error) {
 	said, err := script.ReadSay(sayStep.Text)
 	if err != nil {
 		return nil, fault.Wrapf(err, "%s.say", place)
@@ -176,6 +205,7 @@ func (lineReader _LineReader) linesOfSay(place string, sayStep script.SayStep, b
 			place:      place,
 			say:        speech.Say{Text: part.Text, Voice: lineReader.voiceOf(sayStep.Voice)},
 			soundMarks: part.SoundMarks,
+			cueMarks:   part.CueMarks,
 			stepPlay:   stepPlay,
 		}
 		if waited, waits := part.WaitedSound(); waits {
@@ -188,7 +218,7 @@ func (lineReader _LineReader) linesOfSay(place string, sayStep script.SayStep, b
 	return lines, nil
 }
 
-func (lineReader _LineReader) voiceOf(named string) string {
+func (lineReader *_LineReader) voiceOf(named string) string {
 	if named != "" {
 		return named
 	}
