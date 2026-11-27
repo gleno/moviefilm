@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/gleno/ioc"
 
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
@@ -1768,4 +1769,197 @@ func TestSessionLiveRangeShootAndFilmPausePlayingRunWaitForStillnessAndResumeOnC
 		test.Fatal("rejected Density override on live filmRange paused the playing clock")
 	}
 	situation.close()
+}
+
+func TestSessionLiveGotoHerePausesPlayingRunWaitsForStillnessRefreshesPlaceAndResumesOnCancel(test *testing.T) {
+	situation := newSituation()
+	clock := newPausedClock()
+	clock.resume()
+	showCtx := ioc.WithProvided(test.Context(), script.Script{}, ioc.As[film.PlayClock](clock))
+	show := &_Show{
+		ctx: showCtx,
+		plannedScenes: []film.PlannedScene{
+			{
+				SceneIndex: 0,
+				ScenePlay: film.ScenePlay{
+					Scene:     script.Scene{Id: "intro"},
+					Stretches: []film.Stretch{{Length: time.Second, Steps: []film.StepPlay{{At: 0}}}},
+				},
+			},
+			{
+				SceneIndex: 1,
+				ScenePlay: film.ScenePlay{
+					Scene:     script.Scene{Id: "tail"},
+					Stretches: []film.Stretch{{Length: time.Second, Steps: []film.StepPlay{{At: 0}}}},
+				},
+			},
+		},
+		beats: [][]film.Position{{{}}, {{}}},
+	}
+
+	doneFirst := make(chan struct{})
+	runFirstCancelled := false
+	runFirst := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      show,
+		at:        show.clamp(Position{Scene: 0}),
+		cancel:    func() { runFirstCancelled = true; close(doneFirst) },
+		done:      doneFirst,
+	}
+	situation.enter(runFirst)
+	session := &_Session{
+		root:      test.Context(),
+		stage:     &stage.Stage{},
+		clock:     clock,
+		situation: situation,
+	}
+
+	waitCtx, cancelWait := context.WithCancel(test.Context())
+	cancelledErr := make(chan error, 1)
+	go func() {
+		cancelledErr <- session.gotoAddress(waitCtx, "here", false)
+	}()
+
+	select {
+	case err := <-cancelledErr:
+		test.Fatalf("gotoAddress(here) returned while playing run had held == 0: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !clock.paused() {
+		test.Fatal("expected gotoAddress(here) to pause playing clock while awaiting stillness")
+	}
+	if runFirstCancelled {
+		test.Fatal("gotoAddress(here) cancelled active run before stillness")
+	}
+
+	cancelWait()
+	select {
+	case err := <-cancelledErr:
+		if !errors.Is(err, context.Canceled) {
+			test.Fatalf("gotoAddress(here) expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("gotoAddress(here) did not exit on context cancel")
+	}
+	if clock.paused() {
+		test.Fatal("expected cancelled gotoAddress(here) to resume previously playing clock")
+	}
+	if runFirstCancelled {
+		test.Fatal("cancelled gotoAddress(here) killed active run")
+	}
+
+	sleepCtx, cancelSleep := context.WithCancel(test.Context())
+	sleepDone := make(chan struct{})
+	doneHold := make(chan struct{})
+	runHoldCancelled := false
+	runHold := &_Run{
+		situation: situation,
+		clock:     clock,
+		show:      show,
+		at:        show.clamp(Position{Scene: 0}),
+		cancel: func() {
+			runHoldCancelled = true
+			cancelSleep()
+			<-sleepDone
+			close(doneHold)
+		},
+		done: doneHold,
+	}
+	generationHold := situation.enter(runHold)
+
+	gotoErr := make(chan error, 1)
+	go func() {
+		gotoErr <- session.gotoAddress(test.Context(), "here", false)
+	}()
+
+	select {
+	case err := <-gotoErr:
+		test.Fatalf("gotoAddress(here) returned before active run held on clock: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !clock.paused() {
+		test.Fatal("expected gotoAddress(here) to pause clock while waiting for stillness")
+	}
+	if runHoldCancelled {
+		test.Fatal("gotoAddress(here) cancelled active run before stillness was reached")
+	}
+
+	movedToTail := show.clamp(Position{Scene: 1})
+	situation.updateRun(generationHold, _RunUpdate{at: &movedToTail})
+	go func() {
+		defer close(sleepDone)
+		_ = clock.SleepUntil(sleepCtx, clock.Now().Add(time.Hour))
+	}()
+
+	select {
+	case err := <-gotoErr:
+		if err != nil {
+			test.Fatalf("gotoAddress(here) returned unexpected error after stillness: %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("gotoAddress(here) did not finish after active run reached stillness")
+	}
+
+	state := situation.state()
+	if state.Status != pausedStatus || state.Problem != "" {
+		test.Fatalf("expected paused state without problem after gotoAddress(here, false), got %+v", state)
+	}
+	if state.Position.Scene != 1 || state.Position.SceneId != "tail" {
+		test.Fatalf("gotoAddress(here) did not refresh place.at to tail scene: got %+v", state.Position)
+	}
+	if !clock.paused() {
+		test.Fatal("expected clock to remain paused after gotoAddress(here, false)")
+	}
+	situation.close()
+}
+
+func TestShowNearestBeatAdvancesPastAnchorsAcrossStepsAndStretches(test *testing.T) {
+	show := &_Show{}
+	show.rehearse([]film.PlannedScene{
+		{
+			SceneIndex: 0,
+			ScenePlay: film.ScenePlay{
+				Scene: script.Scene{Id: "intro"},
+				Stretches: []film.Stretch{
+					{
+						Steps: []film.StepPlay{
+							{Anchor: "start_mark"},
+							{Caption: "first"},
+							{Caption: "second"},
+							{Anchor: "mid_mark"},
+							{Caption: "third"},
+							{Anchor: "stretch_end_mark"},
+						},
+					},
+					{
+						Steps: []film.StepPlay{
+							{Anchor: "next_stretch_mark"},
+							{Caption: "fourth"},
+							{Anchor: "tail_mark"},
+						},
+					},
+				},
+			},
+		},
+	})
+
+	cases := []struct {
+		name     string
+		position film.Position
+		expected int
+	}{
+		{name: "leading anchor", position: film.Position{Stretch: 0, Step: 0}, expected: 0},
+		{name: "mid-stretch anchor", position: film.Position{Stretch: 0, Step: 3}, expected: 2},
+		{name: "end-of-stretch anchor before next stretch", position: film.Position{Stretch: 0, Step: 5}, expected: 3},
+		{name: "stretch-start anchor", position: film.Position{Stretch: 1, Step: 0}, expected: 3},
+		{name: "trailing end-of-scene anchor", position: film.Position{Stretch: 1, Step: 2}, expected: 3},
+		{name: "scene end position", position: film.Position{Stretch: 2, Step: 0}, expected: 3},
+	}
+
+	for _, testCase := range cases {
+		if got := show.nearestBeat(0, testCase.position); got != testCase.expected {
+			test.Errorf("%s: nearestBeat(%+v) = %d, want %d", testCase.name, testCase.position, got, testCase.expected)
+		}
+	}
 }

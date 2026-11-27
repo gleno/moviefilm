@@ -116,3 +116,67 @@ func TestClockAwaitStillnessReturnsContextErrorWhenCancelled(test *testing.T) {
 		test.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestPausedClockWithMultipleActiveBranchesIsNotStillUntilAllHoldOrFinish(test *testing.T) {
+	clock := newPausedClock()
+	clock.AdjustActive(1)
+
+	firstCtx, cancelFirst := context.WithCancel(test.Context())
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_ = clock.SleepUntil(firstCtx, clock.Now().Add(time.Hour))
+	}()
+
+	if clock.isStillWithin(test, 80*time.Millisecond) {
+		test.Fatal("clock reported still with only one of two active branches held")
+	}
+
+	secondCtx, cancelSecond := context.WithCancel(test.Context())
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		_ = clock.SleepUntil(secondCtx, clock.Now().Add(time.Hour))
+	}()
+
+	if !clock.isStillWithin(test, time.Second) {
+		test.Fatal("clock did not report still after both active branches held")
+	}
+
+	cancelSecond()
+	<-secondDone
+
+	if clock.isStillWithin(test, 80*time.Millisecond) {
+		test.Fatal("clock reported still after second sleeper exited while two branches were active")
+	}
+
+	stillErr := make(chan error, 1)
+	go func() {
+		stillErr <- clock.awaitStillness(test.Context(), nil)
+	}()
+
+	select {
+	case err := <-stillErr:
+		test.Fatalf("awaitStillness returned before sibling branch finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	clock.AdjustActive(-1)
+
+	select {
+	case err := <-stillErr:
+		if err != nil {
+			test.Fatalf("awaitStillness returned error after sibling finished: %v", err)
+		}
+	case <-time.After(time.Second):
+		test.Fatal("awaitStillness did not wake when AdjustActive(-1) reduced active count to held count")
+	}
+
+	clock.AdjustActive(-5)
+	cancelFirst()
+	<-firstDone
+
+	if clock.isStillWithin(test, 80*time.Millisecond) {
+		test.Fatal("clock reported still with zero held sleepers after negative AdjustActive clamp")
+	}
+}

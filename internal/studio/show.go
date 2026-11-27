@@ -169,6 +169,21 @@ func (show *_Show) nearestBeat(sceneIndex int, position film.Position) int {
 	if sceneIndex < 0 || sceneIndex >= len(show.beats) {
 		return 0
 	}
+	if sceneIndex < len(show.plannedScenes) {
+		stretches := show.plannedScenes[sceneIndex].ScenePlay.Stretches
+		for position.Stretch < len(stretches) && position.Step < len(stretches[position.Stretch].Steps) {
+			if stretches[position.Stretch].Steps[position.Step].Anchor == "" {
+				break
+			}
+			position.Step++
+			for position.Stretch < len(stretches) && position.Step >= len(stretches[position.Stretch].Steps) {
+				if position.Stretch+1 >= len(stretches) {
+					break
+				}
+				position = film.Position{Stretch: position.Stretch + 1, Step: 0}
+			}
+		}
+	}
 	chosen := 0
 	for beat, starts := range show.beats[sceneIndex] {
 		if !position.Before(starts) {

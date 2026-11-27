@@ -12,11 +12,12 @@ type _Clock struct {
 	pausedAt time.Time
 	behind   time.Duration
 	held     int
+	active   int
 	changed  chan struct{}
 }
 
 func newPausedClock() *_Clock {
-	return &_Clock{isPaused: true, pausedAt: time.Now(), changed: make(chan struct{})}
+	return &_Clock{isPaused: true, pausedAt: time.Now(), active: 1, changed: make(chan struct{})}
 }
 
 func (clock *_Clock) Now() time.Time {
@@ -89,13 +90,28 @@ func awaitDueOrChanged(ctx context.Context, waiting _Waiting) error {
 	}
 }
 
+func (clock *_Clock) AdjustActive(delta int) {
+	clock.lock.Lock()
+	defer clock.lock.Unlock()
+	if clock.active <= 0 {
+		clock.active = 1
+	}
+	clock.active += delta
+	if clock.active < 1 {
+		clock.active = 1
+	}
+	if delta < 0 {
+		clock.change()
+	}
+}
+
 func (clock *_Clock) awaitStillness(ctx context.Context, done <-chan struct{}) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		clock.lock.Lock()
-		isStill := !clock.isPaused || clock.held > 0
+		isStill := !clock.isPaused || clock.held >= max(clock.active, 1)
 		changed := clock.changed
 		clock.lock.Unlock()
 		if isStill {
