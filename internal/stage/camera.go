@@ -215,7 +215,18 @@ func (camera *_Camera) takeFrame() error {
 		return err
 	}
 	camera.lastShot = shot
-	return camera.picture.WriteFrame(film.Frame{Jpeg: shot, At: camera.clock.length()})
+	at := camera.clock.length()
+	if err := camera.picture.WriteFrame(film.Frame{Jpeg: shot, At: at}); err != nil {
+		return err
+	}
+	return camera.cassette().shoot(at)
+}
+
+func (camera *_Camera) cassette() *_Cassette {
+	if recording := camera.stage.recordingNow(); recording != nil {
+		return recording.cassette
+	}
+	return nil
 }
 
 func (camera *_Camera) awaits(due time.Time) bool {
@@ -244,6 +255,7 @@ func (camera *_Camera) cutAndJoin() (time.Duration, error) {
 		if len(camera.lastShot) > 0 {
 			lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
 		}
+		lastErr = fault.Coalesce(lastErr, camera.cassette().shoot(length))
 	}
 	return length, fault.Coalesce(filmErr, lastErr)
 }

@@ -32,7 +32,20 @@ func (_Ffmpeg) AssembleFilm(ctx context.Context, assembly film.Assembly) error {
 	if err := soundtrack.mix(ctx, layers, mixed); err != nil {
 		return err
 	}
-	return joinPictures(ctx, assembly, _JoinPaths{workshop: workshop, soundtrack: mixed})
+	if err := joinPictures(ctx, assembly, _JoinPaths{workshop: workshop, soundtrack: mixed}); err != nil {
+		return err
+	}
+	return copySoundtrack(ctx, assembly)
+}
+
+func copySoundtrack(ctx context.Context, assembly film.Assembly) error {
+	if assembly.Soundtrack == "" {
+		return nil
+	}
+	if err := makeDirectoryFor(assembly.Soundtrack); err != nil {
+		return err
+	}
+	return run(ctx, "-i", assembly.Output, "-vn", "-c:a", "copy", "-map_metadata", "-1", "-fflags", "+bitexact", "-movflags", "+faststart", assembly.Soundtrack)
 }
 
 func lengthOf(chunks []film.Chunk) time.Duration {

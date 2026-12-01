@@ -31,10 +31,25 @@ func TestAScriptBecomesAFilmWithPictureSoundAndCaptions(test *testing.T) {
 	out := filepath.Join(test.TempDir(), "film.mp4")
 	captions := strings.TrimSuffix(out, ".mp4") + ".vtt"
 
-	err := run([]string{"film", "--rehearse", "--standalone", "-o", out, filepath.Join(example, "script.jaml")})
+	err := run([]string{"film", "--rehearse", "--standalone", "--html", "-o", out, filepath.Join(example, "script.jaml")})
 
 	if err != nil {
 		test.Fatal(err)
+	}
+	player, err := os.ReadFile(strings.TrimSuffix(out, ".mp4") + ".html")
+	if err != nil {
+		test.Fatal(err)
+	}
+	if cassettes := strings.Count(string(player), `<script class="cassette" type="text/plain">`); cassettes != 1 {
+		test.Errorf("the player holds %d cassettes, expected one for the demo scene", cassettes)
+	}
+	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `"mountLayer"`, `"placeApp"`, `"setCaption"`, `"liftCurtain"`, `"key"`, `"id":"outro"`} {
+		if !strings.Contains(string(player), expected) {
+			test.Errorf("the player misses %s", expected)
+		}
+	}
+	if strings.Contains(string(player), "localhost:47631") {
+		test.Errorf("the player still points at the filmed site")
 	}
 	probed, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "default=nw=1", out).CombinedOutput()
 	if err != nil {

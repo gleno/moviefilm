@@ -8,6 +8,7 @@ moviefilm shot --template callout --size 380x84 --args '{"text":"Hello"}' script
 moviefilm film --only demo_callout..demo_end --draft script.jaml
 moviefilm film --rehearse -o out/film.mp4 script.jaml
 moviefilm film -o out/film.mp4 script.jaml
+moviefilm film --html script.jaml                  # also writes script.html: one file to share
 moviefilm studio --open script.jaml
 ```
 
@@ -136,3 +137,13 @@ Inside a `parallel` block, place `<@name>` cue markers in `say` text to synchron
 - `layer: {..., until: <name>}` sets `over` automatically to the time remaining until `<@name>` (mutually exclusive with `over`).
 - A speaking branch inside `parallel` may contain multiple `say` steps, `wait` steps, `<sound:wait>` splits, and instant steps while sibling branches run concurrently across the full block.
 - Known-duration sibling steps that overrun a cue fail at plan time; after a dynamic `ready` wait, runtime overruns clamp to `0` and emit a `cue-overrun` warning diagnostic (failing under `--strict`).
+
+## HTML Player
+
+`moviefilm film --html` writes one self-contained HTML file beside the MP4 (`script.mp4` -> `script.html`). Open it from disk or send it to someone: it needs no server and no network.
+
+- The stage plays live: the script's templates, captions, pointer and transitions are replayed from a tape of the shoot.
+- Each scene's `browser` layer is filmed alone into a cassette (an H.264 clip) and plays in place of the app, under the live layers.
+- The film's mixed soundtrack is baked in as base64.
+- Controls: play/pause, seek bar with scene marks, time, fullscreen; Space, Left/Right (5s), F.
+- Assets a template fetches over the network at run time are not inlined; import them so the bundle carries them.

@@ -237,6 +237,7 @@ func (hands _Hands) Press(key string) error {
 const announceAStruckKey = `() => { window.dispatchEvent(new Event("moviefilm:key")); }`
 
 func (stage *Stage) tellOfAStruckKey() error {
+	stage.tape(struckKeyCall, []any{})
 	_, err := stage.page.Evaluate(announceAStruckKey)
 	return fault.Wrap(err, "stage: telling the stage page of a struck key")
 }

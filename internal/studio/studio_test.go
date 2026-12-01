@@ -22,6 +22,7 @@ import (
 
 	"github.com/gleno/moviefilm/internal/ffmpeg"
 	"github.com/gleno/moviefilm/internal/film"
+	"github.com/gleno/moviefilm/internal/playback"
 	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/sound"
 	"github.com/gleno/moviefilm/internal/speech"
@@ -166,6 +167,7 @@ func openStudioWithSetup(test *testing.T, setup string) _Opened {
 			ioc.As[speech.VoiceSynthesizer](speech.Silent{}),
 			ioc.As[sound.Synthesizer](sound.Silent{}),
 			ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()),
+			ioc.As[film.PlaybackWriter](playback.NewWriter()),
 		)
 	}})
 	if err != nil {

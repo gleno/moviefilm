@@ -63,6 +63,7 @@ type Stage struct {
 	pageErrors    []string
 	consoleLines  []string
 	consoleErrors []string
+	recording     *_Recording
 }
 
 func Open(ctx context.Context) (*Stage, error) {
@@ -424,6 +425,9 @@ func (stage *Stage) call(function string, arguments ...any) (any, error) {
 	given, err := asPlainData(arguments)
 	if err != nil {
 		return nil, fault.Wrapf(err, "stage: %s", function)
+	}
+	if tapedCalls[function] {
+		stage.tape(function, given)
 	}
 	answer, err := stage.page.Evaluate("(given) => window.moviefilm."+function+"(...given)", given)
 	return answer, fault.Wrapf(err, "stage: %s", function)

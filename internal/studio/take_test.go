@@ -107,6 +107,39 @@ func TestEditingScriptDuringSessionReloadsWithoutResettingApp(test *testing.T) {
 	}
 }
 
+func TestTheStudioFilmsAnHtmlPlayerBesideTheClipWhenAsked(test *testing.T) {
+	opened := openStudio(test)
+	out := filepath.Join(opened.dir, "shared", "click.mp4")
+
+	filmed, err := opened.studio.Film(test.Context(), FilmRequest{Only: "click_scene", Output: out, Html: true})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if filmed.Html != filepath.Join(opened.dir, "shared", "click.html") {
+		test.Fatalf("the player was written to %q", filmed.Html)
+	}
+	written, err := os.ReadFile(filmed.Html)
+	if err != nil {
+		test.Fatal(err)
+	}
+	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `<script class="cassette" type="text/plain">`, `"placeApp"`} {
+		if !strings.Contains(string(written), expected) {
+			test.Errorf("the player misses %s", expected)
+		}
+	}
+
+	plain, err := opened.studio.Film(test.Context(), FilmRequest{Only: "intro"})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if plain.Html != "" {
+		test.Errorf("a film without html reported a player at %q", plain.Html)
+	}
+	if _, err := os.Stat(film.HtmlBeside(plain.Path)); err == nil {
+		test.Errorf("a film without html wrote a player")
+	}
+}
+
 func TestFilmedScenesAssembleInOrderAndPreserveDissolveTransitions(test *testing.T) {
 	opened := openStudio(test)
 

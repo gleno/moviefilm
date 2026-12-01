@@ -31,6 +31,9 @@ type _Performance struct {
 }
 
 func (stage *Stage) HurryScene(ctx context.Context, scenePlay film.ScenePlay) error {
+	if scenePlay.Taped {
+		stage.startRecording().timeBy(nil)
+	}
 	performance := &_Performance{
 		hands:     stage.handsFor(ctx),
 		scenePlay: scenePlay,
@@ -47,6 +50,21 @@ func (stage *Stage) HurryScene(ctx context.Context, scenePlay film.ScenePlay) er
 }
 
 func (stage *Stage) PlayScene(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture) (film.Played, error) {
+	if !scenePlay.Taped {
+		return stage.playScene(ctx, scenePlay, picture)
+	}
+	recording := stage.startRecording()
+	recording.timeBy(nil)
+	recording.cassette = stage.loadCassette(ctx, scenePlay)
+	played, err := stage.playScene(ctx, scenePlay, picture)
+	stage.stopRecording()
+	cassette, cassetteErr := recording.cassette.close()
+	played.Tape = recording.takeCalls()
+	played.Cassette = cassette
+	return played, fault.Coalesce(err, cassetteErr)
+}
+
+func (stage *Stage) playScene(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture) (film.Played, error) {
 	if err := stage.drawCurtain(scenePlay.OpensOn, scenePlay.Scene.Transition); err != nil {
 		return film.Played{}, fault.Coalesce(err, stage.dropCurtain())
 	}
@@ -72,6 +90,9 @@ func (stage *Stage) filmPerformance(ctx context.Context, scenePlay film.ScenePla
 
 func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film.ScenePlay, picture film.Picture, fast bool, whileHeld func() error) (film.Played, error) {
 	clock := newFrameClock(film.FrameRate(ioc.GetProvided[script.Script](ctx).Moviefilm.FramesPerSecond))
+	if recording := stage.recordingNow(); recording != nil {
+		recording.timeBy(clock.length)
+	}
 	ctx, fail := context.WithCancelCause(ioc.WithOverride(ctx, ioc.As[film.PlayClock](clock)))
 	defer fail(nil)
 	var maxLength *time.Duration

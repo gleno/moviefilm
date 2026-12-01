@@ -425,3 +425,105 @@ moviefilm:
 		test.Fatalf("canonical scene 1 bytes = %q, want %q", string(canonicalBytes), "canonical-bytes")
 	}
 }
+
+type _TapingPlayer struct {
+	hurriedTaped []bool
+	cassettes    []string
+}
+
+func (player *_TapingPlayer) HurryScene(_ context.Context, scenePlay ScenePlay) error {
+	player.hurriedTaped = append(player.hurriedTaped, scenePlay.Taped)
+	return nil
+}
+
+func (player *_TapingPlayer) PlayScene(_ context.Context, scenePlay ScenePlay, _ Picture) (Played, error) {
+	player.cassettes = append(player.cassettes, scenePlay.CassettePath)
+	played := Played{StretchStarts: map[int]time.Duration{0: 0}, Length: 1500 * time.Millisecond}
+	if scenePlay.Taped {
+		played.Tape = []TapedCall{{At: 0, Call: "clearLayers", Arguments: []any{[]any{}}}}
+	}
+	return played, nil
+}
+
+type _KeptPlaybackWriter struct {
+	written []Playback
+}
+
+func (writer *_KeptPlaybackWriter) WritePlayback(_ context.Context, playback Playback) error {
+	writer.written = append(writer.written, playback)
+	return nil
+}
+
+const twoSlideScenes = `
+voices:
+  v: {provider: silent, model: m, id: i, default: true}
+templates:
+  slide: {jsx: mfs/slide.tsx, args: {title: string}}
+moviefilm:
+  size: {width: 1280, height: 720}
+  fps: 30
+  scenes:
+    - id: one
+      layers: [{name: main, template: slide, args: {title: One}}]
+      steps: [{say: "One."}]
+    - id: two
+      layers: [{name: main, template: slide, args: {title: Two}}]
+      steps: [{say: "Two."}]
+`
+
+func TestShootWithHtmlTapesEverySceneAndWritesPlaybackOnTheFilmTimeline(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, twoSlideScenes, speech.Silent{})
+	assembler := &_StubAssembler{}
+	player := &_TapingPlayer{}
+	writer := &_KeptPlaybackWriter{}
+	ctx = ioc.WithProvided(ctx, ioc.As[FilmAssembler](assembler), ioc.As[ScenePlayer](player), ioc.As[PlaybackWriter](writer))
+	plannedRange, err := PlanRange(ctx, nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	output := filepath.Join(loaded.Directory(), "custom.mp4")
+	if _, err := Shoot(ctx, plannedRange, ShootOptions{Output: output, Html: HtmlBeside(output)}); err != nil {
+		test.Fatal(err)
+	}
+	if len(writer.written) != 1 {
+		test.Fatalf("playbacks written = %d", len(writer.written))
+	}
+	playback := writer.written[0]
+	if playback.Output != filepath.Join(loaded.Directory(), "custom.html") || playback.Soundtrack == "" || playback.Soundtrack != assembler.assembled.Soundtrack {
+		test.Fatalf("playback output %q soundtrack %q assembled %q", playback.Output, playback.Soundtrack, assembler.assembled.Soundtrack)
+	}
+	if len(playback.Scenes) != 2 || playback.Scenes[0].Starts != 0 || playback.Scenes[1].Starts != 1500*time.Millisecond || playback.Length != 3*time.Second {
+		test.Fatalf("playback timeline = %+v length %s", playback.Scenes, playback.Length)
+	}
+	for index, scene := range playback.Scenes {
+		if len(scene.Tape) != 1 || !strings.HasPrefix(filepath.Base(player.cassettes[index]), "0") || filepath.Base(filepath.Dir(player.cassettes[index])) != "cassettes" {
+			test.Fatalf("scene %d tape %v cassette %q", index, scene.Tape, player.cassettes[index])
+		}
+	}
+	if playback.Size.Width != 1280 || playback.FrameRate != 30 || playback.Title == "" {
+		test.Fatalf("playback header = %+v", playback)
+	}
+}
+
+func TestShootWithoutHtmlTapesNothing(test *testing.T) {
+	ctx, loaded := loadFilmContext(test, twoSlideScenes, speech.Silent{})
+	assembler := &_StubAssembler{}
+	player := &_TapingPlayer{}
+	ctx = ioc.WithProvided(ctx, ioc.As[FilmAssembler](assembler), ioc.As[ScenePlayer](player))
+	plannedRange, err := PlanRange(ctx, nil)
+	if err != nil {
+		test.Fatal(err)
+	}
+	filmedScenes, err := Shoot(ctx, plannedRange, ShootOptions{Output: filepath.Join(loaded.Directory(), "plain.mp4")})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if assembler.assembled.Soundtrack != "" {
+		test.Fatalf("soundtrack = %q", assembler.assembled.Soundtrack)
+	}
+	for index, filmedScene := range filmedScenes {
+		if len(filmedScene.Played.Tape) != 0 || player.cassettes[index] != "" {
+			test.Fatalf("scene %d was taped", index)
+		}
+	}
+}

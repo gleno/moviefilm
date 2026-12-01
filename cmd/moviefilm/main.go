@@ -28,6 +28,7 @@ import (
 	"github.com/gleno/moviefilm/internal/ffmpeg"
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/keychain"
+	"github.com/gleno/moviefilm/internal/playback"
 	"github.com/gleno/moviefilm/internal/script"
 	"github.com/gleno/moviefilm/internal/secret"
 	"github.com/gleno/moviefilm/internal/setup"
@@ -40,7 +41,7 @@ import (
 const usage = `usage:
   moviefilm check script.jaml
   moviefilm shot [--at POINT | --only RANGE --every DUR | --template NAME [--size WxH] [--state S] [--args JSON]] [-o PATH] [--voices live|cached|silent] [--rehearse] [--strict] [--studio URL] [--standalone] script.jaml
-  moviefilm film [--only RANGE] [-o PATH] [--draft] [--density F] [--fps N] [--voices live|cached|silent] [--rehearse] [--strict] [--max-characters N] [--max-sound DUR] [--max-run DUR] [--studio URL] [--standalone] script.jaml
+  moviefilm film [--only RANGE] [-o PATH] [--html] [--draft] [--density F] [--fps N] [--voices live|cached|silent] [--rehearse] [--strict] [--max-characters N] [--max-sound DUR] [--max-run DUR] [--studio URL] [--standalone] script.jaml
   moviefilm studio [--open] [--port N] [--voices live|cached|silent] [--rehearse] [--max-characters N] [--max-sound DUR] [-o PATH] script.jaml`
 
 const (
@@ -495,6 +496,7 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	voicing.declare(flags, "live")
 	onlyFlag := flags.String("only", "", "range to film (e.g. a..b, ..10s, scene_id)")
 	outputFlag := flags.String("o", "", "output MP4 path")
+	htmlFlag := flags.Bool("html", false, "also write a self-contained HTML player beside the MP4")
 	draftFlag := flags.Bool("draft", false, "shorthand for --fps 15 --density 1 --voices=cached")
 	densityFlag := flags.Float64("density", 0, "override pixel density")
 	fpsFlag := flags.Int("fps", 0, "override frames per second")
@@ -556,6 +558,7 @@ func makeFilm(ctx context.Context, arguments []string) error {
 		return proxyFilm(ctx, studioUrl, studio.FilmRequest{
 			Only:    *onlyFlag,
 			Output:  outputPath,
+			Html:    *htmlFlag,
 			Fps:     fps,
 			Density: density,
 			Strict:  *strictFlag,
@@ -598,7 +601,7 @@ func makeFilm(ctx context.Context, arguments []string) error {
 		loaded.Moviefilm = updated
 	}
 
-	ctx = ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()))
+	ctx = ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()), ioc.As[film.PlaybackWriter](playback.NewWriter()))
 	plannedRange, err := film.PlanRange(ctx, chosen)
 	if err != nil {
 		return err
@@ -624,13 +627,21 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	}
 	defer filmedBrowser.Close()
 
+	htmlOutput := ""
+	if *htmlFlag {
+		htmlOutput = film.HtmlBeside(output)
+	}
 	if _, err := film.Shoot(ioc.WithProvided(ctx, ioc.As[film.ScenePlayer](filmedBrowser)), plannedRange, film.ShootOptions{
 		Output: output,
+		Html:   htmlOutput,
 		Strict: *strictFlag,
 	}); err != nil {
 		return fault.Coalesce(err, context.Cause(ctx))
 	}
 	log.Printf("wrote %s", output)
+	if htmlOutput != "" {
+		log.Printf("wrote %s", htmlOutput)
+	}
 	return nil
 }
 
@@ -664,6 +675,9 @@ func proxyFilm(ctx context.Context, studioUrl string, request studio.FilmRequest
 		return fault.Errorf("studio /film: response missing output path")
 	}
 	log.Printf("wrote %s", filmed.Path)
+	if filmed.Html != "" {
+		log.Printf("wrote %s", filmed.Html)
+	}
 	return nil
 }
 
@@ -703,7 +717,7 @@ func runStudio(ctx context.Context, arguments []string) error {
 		OutputPath: *outputFlag,
 		Voices:     mode,
 		Provide: func(ctx context.Context, loaded script.Script) context.Context {
-			return ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()))
+			return ioc.WithProvided(provideVoices(ctx, loaded), ioc.As[film.FilmAssembler](ffmpeg.NewFilmAssembler()), ioc.As[film.PlaybackWriter](playback.NewWriter()))
 		},
 	})
 	if err != nil {

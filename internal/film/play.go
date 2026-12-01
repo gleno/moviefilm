@@ -40,6 +40,8 @@ type ScenePlay struct {
 	LiveTake      bool
 	NonCanonical  bool
 	Strict        bool
+	Taped         bool
+	CassettePath  string
 }
 
 type Position struct {
@@ -162,6 +164,14 @@ type Played struct {
 	Length        time.Duration
 	Closing       []byte
 	Diagnostics   []Diagnostic
+	Tape          []TapedCall
+	Cassette      *PictureFile
+}
+
+type TapedCall struct {
+	At        time.Duration
+	Call      string
+	Arguments []any
 }
 
 type ActionSound struct {

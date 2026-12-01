@@ -68,8 +68,31 @@ func (frameRate FrameRate) Rounded(length time.Duration) time.Duration {
 }
 
 type Assembly struct {
-	Output string
-	Chunks []Chunk
+	Output     string
+	Soundtrack string
+	Chunks     []Chunk
+}
+
+type PlaybackWriter interface {
+	WritePlayback(ctx context.Context, playback Playback) error
+}
+
+type Playback struct {
+	Output     string
+	Title      string
+	Size       script.Size
+	FrameRate  FrameRate
+	Length     time.Duration
+	Soundtrack string
+	Scenes     []PlaybackScene
+}
+
+type PlaybackScene struct {
+	Id       string
+	Starts   time.Duration
+	Length   time.Duration
+	Tape     []TapedCall
+	Cassette *PictureFile
 }
 
 type Chunk struct {

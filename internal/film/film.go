@@ -44,12 +44,24 @@ type FilmedScene struct {
 
 type ShootOptions struct {
 	Output string
+	Html   string
 	Strict bool
+}
+
+type Outputs struct {
+	Film string
+	Html string
+}
+
+func HtmlBeside(filmPath string) string {
+	return strings.TrimSuffix(filmPath, filepath.Ext(filmPath)) + ".html"
 }
 
 func Shoot(ctx context.Context, plannedRange PlannedRange, options ShootOptions) ([]FilmedScene, error) {
 	player := ioc.GetProvided[ScenePlayer](ctx)
+	taped := options.Html != ""
 	for _, hurry := range plannedRange.HurryScenes {
+		hurry.Taped = taped
 		if err := player.HurryScene(ctx, hurry); err != nil {
 			return nil, fault.Wrapf(err, "moviefilm.scenes[%d]", hurry.SceneIndex)
 		}
@@ -60,6 +72,7 @@ func Shoot(ctx context.Context, plannedRange PlannedRange, options ShootOptions)
 		log.Printf("filming scene %d of %d", index+1, len(plannedRange.Scenes))
 		prepared := plannedScene.After(before)
 		prepared.ScenePlay.Strict = options.Strict
+		prepared.ScenePlay.Taped = taped
 		filmedScene, err := FilmScene(ctx, plannedScene.SceneIndex, prepared)
 		if err != nil {
 			return filmedScenes, err
@@ -67,7 +80,7 @@ func Shoot(ctx context.Context, plannedRange PlannedRange, options ShootOptions)
 		filmedScenes = append(filmedScenes, filmedScene)
 		before = filmedScene
 	}
-	if err := AssembleFilmedScenesTo(ctx, options.Output, filmedScenes); err != nil {
+	if err := AssembleFilmAndPlaybackTo(ctx, Outputs{Film: options.Output, Html: options.Html}, filmedScenes); err != nil {
 		return filmedScenes, err
 	}
 	return filmedScenes, nil
@@ -106,6 +119,9 @@ func FilmScene(ctx context.Context, number int, plannedScene PlannedScene) (Film
 	}
 	temporaryPictureFile := destinationFile
 	temporaryPictureFile.Path = temporaryPath
+	if plannedScene.ScenePlay.Taped {
+		plannedScene.ScenePlay.CassettePath = filepath.Join(loaded.Workshop(), "cassettes", baseName+".mp4")
+	}
 	played, err := shootScene(ctx, plannedScene, temporaryPictureFile)
 	filmedScene := FilmedScene{PlannedScene: plannedScene, Played: played, PictureFile: destinationFile}
 	if err != nil {
@@ -168,7 +184,12 @@ func sharingTracks(filmedScenes []FilmedScene) []PlannedScene {
 }
 
 func AssembleFilmedScenesTo(ctx context.Context, output string, filmedScenes []FilmedScene) error {
+	return AssembleFilmAndPlaybackTo(ctx, Outputs{Film: output}, filmedScenes)
+}
+
+func AssembleFilmAndPlaybackTo(ctx context.Context, outputs Outputs, filmedScenes []FilmedScene) error {
 	loaded := ioc.GetProvided[script.Script](ctx)
+	output := outputs.Film
 	if output == "" {
 		output = loaded.DefaultOutput()
 	}
@@ -177,6 +198,9 @@ func AssembleFilmedScenesTo(ctx context.Context, output string, filmedScenes []F
 	}
 	plannedScenes := sharingTracks(filmedScenes)
 	assembly := Assembly{Output: output}
+	if outputs.Html != "" {
+		assembly.Soundtrack = filepath.Join(loaded.Workshop(), "playback", "soundtrack.m4a")
+	}
 	var playeds []Played
 	for index, filmedScene := range filmedScenes {
 		playeds = append(playeds, filmedScene.Played)
@@ -191,11 +215,41 @@ func AssembleFilmedScenesTo(ctx context.Context, output string, filmedScenes []F
 	if err := ioc.GetProvided[FilmAssembler](ctx).AssembleFilm(ctx, assembly); err != nil {
 		return err
 	}
-	if !loaded.Moviefilm.Captions.File {
+	if loaded.Moviefilm.Captions.File {
+		captions := strings.TrimSuffix(assembly.Output, filepath.Ext(assembly.Output)) + ".vtt"
+		if err := os.WriteFile(captions, []byte(writeWebVtt(assembly.captionCues(plannedScenes, playeds))), 0o644); err != nil {
+			return fault.Wrap(err, "writing the captions")
+		}
+	}
+	if outputs.Html == "" {
 		return nil
 	}
-	captions := strings.TrimSuffix(assembly.Output, filepath.Ext(assembly.Output)) + ".vtt"
-	return fault.Wrap(os.WriteFile(captions, []byte(writeWebVtt(assembly.captionCues(plannedScenes, playeds))), 0o644), "writing the captions")
+	log.Printf("writing %s", outputs.Html)
+	playback := PlaybackOf(loaded, filmedScenes)
+	playback.Output = outputs.Html
+	playback.Soundtrack = assembly.Soundtrack
+	return ioc.GetProvided[PlaybackWriter](ctx).WritePlayback(ctx, playback)
+}
+
+func PlaybackOf(loaded script.Script, filmedScenes []FilmedScene) Playback {
+	base := filepath.Base(loaded.Path())
+	playback := Playback{
+		Title:     strings.TrimSuffix(base, filepath.Ext(base)),
+		Size:      loaded.Moviefilm.Size,
+		FrameRate: FrameRate(loaded.Moviefilm.FramesPerSecond),
+	}
+	for _, filmedScene := range filmedScenes {
+		length := chunkLength(filmedScene)
+		playback.Scenes = append(playback.Scenes, PlaybackScene{
+			Id:       filmedScene.PlannedScene.ScenePlay.Scene.Id,
+			Starts:   playback.Length,
+			Length:   length,
+			Tape:     filmedScene.Played.Tape,
+			Cassette: filmedScene.Played.Cassette,
+		})
+		playback.Length += length
+	}
+	return playback
 }
 
 func shootScene(ctx context.Context, plannedScene PlannedScene, pictureFile PictureFile) (Played, error) {

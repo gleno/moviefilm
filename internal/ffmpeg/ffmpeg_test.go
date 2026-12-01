@@ -582,3 +582,26 @@ func TestMixInPartsUsesUniqueFilenamesAcrossRecursiveTiers(test *testing.T) {
 		test.Errorf("five tones across recursive mixInParts tiers should leave 6 silences, got %d: %v", len(silences), silences)
 	}
 }
+
+func TestAnAssembledFilmAlsoLeavesItsSoundtrackAloneWhenAsked(test *testing.T) {
+	directory := test.TempDir()
+	pictureFile := film.PictureFile{Path: filepath.Join(directory, "spoken.mp4"), Size: script.Size{Width: 320, Height: 180}, FrameRate: 10}
+	recordPicture(test, pictureFile, film.Frame{Jpeg: makeSolidJpeg(test, red), At: 0}, film.Frame{Jpeg: makeSolidJpeg(test, red), At: 2 * time.Second})
+	soundtrack := filepath.Join(directory, "playback", "soundtrack.m4a")
+
+	err := NewFilmAssembler().AssembleFilm(test.Context(), film.Assembly{Output: filepath.Join(directory, "film.mp4"), Soundtrack: soundtrack, Chunks: []film.Chunk{
+		{PictureFile: pictureFile, Length: 2 * time.Second, PlacedCues: []film.PlacedCue{{Cue: film.Cue{Clip: makeTone(500 * time.Millisecond), Volume: 1}, At: time.Second}}},
+	}})
+
+	if err != nil {
+		test.Fatal(err)
+	}
+	probed := runTool(test, "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "default=nw=1", soundtrack)
+	if strings.Contains(probed, "codec_type=video") || !strings.Contains(probed, "codec_name=aac") {
+		test.Errorf("expected only an aac sound in\n%s", probed)
+	}
+	length, _ := strconv.ParseFloat(regexp.MustCompile(`duration=([0-9.]+)`).FindStringSubmatch(probed)[1], 64)
+	if length < 1.9 || length > 2.15 {
+		test.Errorf("the soundtrack of a two second film plays for %.2f seconds", length)
+	}
+}

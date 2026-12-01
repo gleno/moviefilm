@@ -40,6 +40,7 @@ type ShotResult struct {
 type FilmRequest struct {
 	Only    string  `json:"only,omitzero"`
 	Output  string  `json:"output,omitzero"`
+	Html    bool    `json:"html,omitzero"`
 	Fps     int     `json:"fps,omitzero"`
 	Density float64 `json:"density,omitzero"`
 	Strict  bool    `json:"strict,omitzero"`
@@ -47,6 +48,7 @@ type FilmRequest struct {
 
 type Filmed struct {
 	Path        string            `json:"path"`
+	Html        string            `json:"html,omitzero"`
 	Duration    float64           `json:"duration"`
 	Scenes      []int             `json:"scenes"`
 	Diagnostics []film.Diagnostic `json:"diagnostics"`
@@ -760,13 +762,19 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 			before = prev
 		}
 	}
+	htmlOutput := ""
+	if request.Html {
+		htmlOutput = film.HtmlBeside(output)
+	}
 	for _, hurry := range plannedRange.HurryScenes {
+		hurry.Taped = request.Html
 		if hurryErr := session.stage.HurryScene(filmCtx, hurry); hurryErr != nil {
 			return Filmed{}, fault.Wrapf(hurryErr, "moviefilm.scenes[%d]", hurry.SceneIndex)
 		}
 	}
 	for _, plannedScene := range plannedRange.Scenes {
 		prepared, canonical := prepareSceneForFilm(plannedScene, before, request, show.loaded.Moviefilm, loaded.Moviefilm, isLiveTake)
+		prepared.ScenePlay.Taped = request.Html
 		if canonical {
 			delete(session.filmedScenes, plannedScene.SceneIndex)
 		}
@@ -787,7 +795,7 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 		before = filmedScene
 	}
 
-	if assembleErr := film.AssembleFilmedScenesTo(filmCtx, output, filmedScenes); assembleErr != nil {
+	if assembleErr := film.AssembleFilmAndPlaybackTo(filmCtx, film.Outputs{Film: output, Html: htmlOutput}, filmedScenes); assembleErr != nil {
 		return Filmed{}, assembleErr
 	}
 
@@ -804,6 +812,7 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 	}
 	return Filmed{
 		Path:        output,
+		Html:        htmlOutput,
 		Duration:    totalDuration.Seconds(),
 		Scenes:      sceneIndices,
 		Diagnostics: diagnostics,
