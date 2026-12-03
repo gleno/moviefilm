@@ -8,7 +8,8 @@ moviefilm shot --template callout --size 380x84 --args '{"text":"Hello"}' script
 moviefilm film --only demo_callout..demo_end --draft script.jaml
 moviefilm film --rehearse -o out/film.mp4 script.jaml
 moviefilm film -o out/film.mp4 script.jaml
-moviefilm film --html script.jaml                  # also writes script.html: one file to share
+moviefilm film --html script.jaml                  # writes script.html only: one file to share
+moviefilm film -o out/film.html script.jaml        # .html output implies HTML-only mode
 moviefilm studio --open script.jaml
 ```
 
@@ -140,10 +141,10 @@ Inside a `parallel` block, place `<@name>` cue markers in `say` text to synchron
 
 ## HTML Player
 
-`moviefilm film --html` writes one self-contained HTML file beside the MP4 (`script.mp4` -> `script.html`). Open it from disk or send it to someone: it needs no server and no network.
+`moviefilm film --html script.jaml` (or `-o out/film.html`) writes a single self-contained HTML file without encoding an MP4 (`script.jaml` -> `script.html`). Open it from disk or send it to someone: it needs no server and no network.
 
 - The stage plays live: the script's templates, captions, pointer and transitions are replayed from a tape of the shoot.
-- Each scene's `browser` layer is filmed alone into a cassette (an H.264 clip) and plays in place of the app, under the live layers.
-- The film's mixed soundtrack is baked in as base64.
-- Controls: play/pause, seek bar with scene marks, time, fullscreen; Space, Left/Right (5s), F.
+- Each scene's `browser` layer is captured into a **DOM cassette**: initial DOM snapshots, timed DOM/CSSOM mutations, form values, scrolls, focus/hover states, and mid-scene navigations, with stylesheets, fonts, images, and SVGs captured from Chromium's network layer into a deduplicated asset pool. It replays as crisp, inert HTML inside `#moviefilm-app` under the live overlay layers — no video cassettes and no captured app JavaScript run at playback.
+- The film's mixed soundtrack is baked in as base64 `.m4a` (audio-only ffmpeg mix).
+- Controls: play/pause, seek bar with scene marks, time, fullscreen; Space / K, Left / Right (5s), F.
 - Assets a template fetches over the network at run time are not inlined; import them so the bundle carries them.

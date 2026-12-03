@@ -126,21 +126,26 @@ func (clock *_FrameClock) step() {
 }
 
 type _Camera struct {
-	stage       *Stage
-	picture     film.Picture
-	clock       *_FrameClock
-	transition  *script.Transition
-	fast        bool
-	maxLength   *time.Duration
-	lastShot    []byte
-	cut         chan struct{}
-	filmed      chan error
-	stopFilming func() (time.Duration, error)
-	end         func() (time.Duration, error)
+	stage          *Stage
+	picture        film.Picture
+	clock          *_FrameClock
+	transition     *script.Transition
+	fast           bool
+	captureClosing bool
+	maxLength      *time.Duration
+	lastShot       []byte
+	cut            chan struct{}
+	filmed         chan error
+	stopFilming    func() (time.Duration, error)
+	end            func() (time.Duration, error)
 }
 
 func (stage *Stage) startFilming(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, maxLength *time.Duration, fail context.CancelCauseFunc) (*_Camera, error) {
-	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, maxLength: maxLength, cut: make(chan struct{}), filmed: make(chan error, 1)}
+	return stage.startCamera(clock, picture, transition, fast, false, maxLength, fail)
+}
+
+func (stage *Stage) startCamera(clock *_FrameClock, picture film.Picture, transition *script.Transition, fast bool, captureClosing bool, maxLength *time.Duration, fail context.CancelCauseFunc) (*_Camera, error) {
+	camera := &_Camera{stage: stage, picture: picture, clock: clock, transition: transition, fast: fast, captureClosing: captureClosing, maxLength: maxLength, cut: make(chan struct{}), filmed: make(chan error, 1)}
 	camera.stopFilming = sync.OnceValues(camera.cutAndJoin)
 	camera.end = sync.OnceValues(camera.stop)
 	if err := stage.holdPageClocks(); err != nil {
@@ -180,7 +185,7 @@ func (camera *_Camera) film() error {
 			<-camera.cut
 			return nil
 		}
-		if camera.picture == nil {
+		if camera.picture == nil && camera.fast {
 			if !camera.clock.waitForSleeper(camera.cut) {
 				return nil
 			}
@@ -216,17 +221,7 @@ func (camera *_Camera) takeFrame() error {
 	}
 	camera.lastShot = shot
 	at := camera.clock.length()
-	if err := camera.picture.WriteFrame(film.Frame{Jpeg: shot, At: at}); err != nil {
-		return err
-	}
-	return camera.cassette().shoot(at)
-}
-
-func (camera *_Camera) cassette() *_Cassette {
-	if recording := camera.stage.recordingNow(); recording != nil {
-		return recording.cassette
-	}
-	return nil
+	return camera.picture.WriteFrame(film.Frame{Jpeg: shot, At: at})
 }
 
 func (camera *_Camera) awaits(due time.Time) bool {
@@ -248,14 +243,21 @@ func (camera *_Camera) cutAndJoin() (time.Duration, error) {
 	filmErr := <-camera.filmed
 	length := camera.clock.length()
 	var lastErr error
-	if camera.picture != nil && filmErr == nil {
-		if shot, err := camera.stage.shootFrame(); err == nil {
-			camera.lastShot = shot
+	if filmErr == nil {
+		if camera.picture != nil {
+			if shot, err := camera.stage.shootFrame(); err == nil {
+				camera.lastShot = shot
+			}
+			if len(camera.lastShot) > 0 {
+				lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
+			}
+		} else if camera.captureClosing {
+			if shot, err := camera.stage.shootFrame(); err == nil {
+				camera.lastShot = shot
+			} else {
+				lastErr = err
+			}
 		}
-		if len(camera.lastShot) > 0 {
-			lastErr = camera.picture.WriteFrame(film.Frame{Jpeg: camera.lastShot, At: length})
-		}
-		lastErr = fault.Coalesce(lastErr, camera.cassette().shoot(length))
 	}
 	return length, fault.Coalesce(filmErr, lastErr)
 }

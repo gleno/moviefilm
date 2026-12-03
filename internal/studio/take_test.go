@@ -107,22 +107,35 @@ func TestEditingScriptDuringSessionReloadsWithoutResettingApp(test *testing.T) {
 	}
 }
 
-func TestTheStudioFilmsAnHtmlPlayerBesideTheClipWhenAsked(test *testing.T) {
+func TestTheStudioFilmsHtmlOnlyWithDomCassettesWithoutDisturbingMp4Cache(test *testing.T) {
 	opened := openStudio(test)
-	out := filepath.Join(opened.dir, "shared", "click.mp4")
+	badOut := filepath.Join(opened.dir, "shared", "click.mp4")
+	if _, err := opened.studio.Film(test.Context(), FilmRequest{Only: "click_scene", Output: badOut, Html: true}); err == nil {
+		test.Fatalf("expected error for Html: true with .mp4 output")
+	}
 
-	filmed, err := opened.studio.Film(test.Context(), FilmRequest{Only: "click_scene", Output: out, Html: true})
+	htmlOut := filepath.Join(opened.dir, "shared", "click.html")
+	filmed, err := opened.studio.Film(test.Context(), FilmRequest{Only: "click_scene", Output: htmlOut})
 	if err != nil {
 		test.Fatal(err)
 	}
-	if filmed.Html != filepath.Join(opened.dir, "shared", "click.html") {
-		test.Fatalf("the player was written to %q", filmed.Html)
+	if filmed.Html != htmlOut || filmed.Path != htmlOut {
+		test.Fatalf("HTML-only film reported Path=%q Html=%q, want %q", filmed.Path, filmed.Html, htmlOut)
+	}
+	if _, err := os.Stat(badOut); err == nil {
+		test.Errorf("HTML-only studio film unexpectedly wrote %q", badOut)
+	}
+	if _, err := opened.studio.Assemble(test.Context(), ""); err == nil {
+		test.Errorf("HTML-only studio film polluted canonical MP4 scene cache used by /assemble")
 	}
 	written, err := os.ReadFile(filmed.Html)
 	if err != nil {
 		test.Fatal(err)
 	}
-	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `<script class="cassette" type="text/plain">`, `"placeApp"`} {
+	if strings.Contains(string(written), `class="cassette"`) {
+		test.Errorf("obsolete video cassette tag present in studio HTML output")
+	}
+	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `"snapshot"`, `"placeApp"`} {
 		if !strings.Contains(string(written), expected) {
 			test.Errorf("the player misses %s", expected)
 		}

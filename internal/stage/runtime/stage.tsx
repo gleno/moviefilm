@@ -490,21 +490,6 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
     appLayer.innerHTML = `<iframe name="${appName}"></iframe>`;
   }
 
-  let loweredAppZIndex: string | null = null;
-
-  function raiseApp(): Box | null {
-    if (appLayer.hidden) return null;
-    if (loweredAppZIndex === null) loweredAppZIndex = appLayer.style.zIndex;
-    appLayer.style.zIndex = "2147483647";
-    return boxOf(appLayer);
-  }
-
-  function lowerApp() {
-    if (loweredAppZIndex === null) return;
-    appLayer.style.zIndex = loweredAppZIndex;
-    loweredAppZIndex = null;
-  }
-
   function appBox(): Box | null {
     if (appLayer.hidden) return null;
     return boxOf(appLayer);
@@ -848,8 +833,6 @@ export function startStage(initialModules: TemplateModules, initialHandoff?: Han
       hideApp,
       resetApp,
       appBox,
-      raiseApp,
-      lowerApp,
       measureInLayer,
       setCaption,
       drawCurtain,

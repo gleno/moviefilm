@@ -2,17 +2,31 @@ package stage
 
 import (
 	"context"
-	"encoding/base64"
-	"math"
+	_ "embed"
+	"encoding/json/v2"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/evanw/esbuild/pkg/api"
 	"github.com/gleno/fault"
-	"github.com/gleno/ioc"
+	"github.com/mxschmitt/playwright-go"
 
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
 )
+
+//go:embed runtime/cassette.ts
+var cassetteRecorderSource string
+
+var buildCassetteRecorder = sync.OnceValues(func() (string, error) {
+	built := api.Transform(cassetteRecorderSource, api.TransformOptions{Loader: api.LoaderTS, Format: api.FormatIIFE, Target: api.ES2022})
+	if len(built.Errors) > 0 {
+		return "", fault.Errorf("stage: building the cassette recorder: %s", strings.Join(describe(built.Errors), "; "))
+	}
+	return string(built.Code), nil
+})
 
 var tapedCalls = map[string]bool{
 	"mountLayer":   true,
@@ -33,10 +47,13 @@ var tapedCalls = map[string]bool{
 const struckKeyCall = "key"
 
 type _Recording struct {
-	lock     sync.Mutex
-	now      func() time.Duration
-	calls    []film.TapedCall
-	cassette *_Cassette
+	lock           sync.Mutex
+	now            func() time.Duration
+	calls          []film.TapedCall
+	cassetteActive bool
+	cassetteEvents []film.CassetteEvent
+	navLock        sync.Mutex
+	navWait        sync.WaitGroup
 }
 
 func (stage *Stage) recordingNow() *_Recording {
@@ -60,6 +77,47 @@ func (stage *Stage) stopRecording() *_Recording {
 	recording := stage.recording
 	stage.recording = nil
 	return recording
+}
+
+func (recording *_Recording) currentTime() time.Duration {
+	recording.lock.Lock()
+	defer recording.lock.Unlock()
+	if recording.now == nil {
+		return 0
+	}
+	return recording.now()
+}
+
+func (recording *_Recording) isCassetteActive() bool {
+	recording.lock.Lock()
+	defer recording.lock.Unlock()
+	return recording.cassetteActive
+}
+
+func (recording *_Recording) setCassetteActive(active bool) {
+	recording.lock.Lock()
+	defer recording.lock.Unlock()
+	recording.cassetteActive = active
+}
+
+func (recording *_Recording) appendCassetteEvents(at time.Duration, events []film.CassetteEvent) {
+	if len(events) == 0 {
+		return
+	}
+	recording.lock.Lock()
+	defer recording.lock.Unlock()
+	for _, event := range events {
+		event.At = at
+		recording.cassetteEvents = append(recording.cassetteEvents, event)
+	}
+}
+
+func (recording *_Recording) takeCassetteEvents() []film.CassetteEvent {
+	recording.lock.Lock()
+	defer recording.lock.Unlock()
+	events := recording.cassetteEvents
+	recording.cassetteEvents = nil
+	return events
 }
 
 func (stage *Stage) tape(call string, arguments any) {
@@ -91,90 +149,141 @@ func (recording *_Recording) takeCalls() []film.TapedCall {
 	return calls
 }
 
-type _Cassette struct {
-	ctx         context.Context
-	stage       *Stage
-	pictureFile film.PictureFile
-	density     float64
-	picture     film.Picture
+func (stage *Stage) hasBrowserLayer() bool {
+	stage.layerLock.Lock()
+	defer stage.layerLock.Unlock()
+	return stage.browserLayerName != ""
 }
 
-func (stage *Stage) loadCassette(ctx context.Context, scenePlay film.ScenePlay) *_Cassette {
-	if scenePlay.CassettePath == "" {
-		return nil
-	}
-	moviefilm := ioc.GetProvided[script.Script](ctx).Moviefilm
-	return &_Cassette{
-		ctx:         ctx,
-		stage:       stage,
-		pictureFile: film.PictureFile{Path: scenePlay.CassettePath, FrameRate: film.FrameRate(moviefilm.FramesPerSecond)},
-		density:     moviefilm.PixelDensity(),
-	}
-}
-
-func (cassette *_Cassette) shoot(at time.Duration) error {
-	if cassette == nil {
-		return nil
-	}
-	raised, err := cassette.stage.call("raiseApp")
+func (stage *Stage) startAppCassette(recording *_Recording) error {
+	app, err := stage.requireApp()
 	if err != nil {
 		return err
 	}
-	if raised == nil {
-		return nil
-	}
-	box, err := decodeBox(raised)
-	if err != nil || box.Width <= 0 || box.Height <= 0 {
-		_, lowerErr := cassette.stage.call("lowerApp")
-		return fault.Coalesce(fault.Wrap(err, "stage: measuring the app for its cassette"), lowerErr)
-	}
-	shot, shootErr := cassette.stage.shootBox(box)
-	_, lowerErr := cassette.stage.call("lowerApp")
-	if err := fault.Coalesce(shootErr, lowerErr); err != nil {
+	recorder, err := buildCassetteRecorder()
+	if err != nil {
 		return err
 	}
-	if cassette.picture == nil {
-		cassette.pictureFile.Size = script.Size{Width: evenPixels(box.Width * cassette.density), Height: evenPixels(box.Height * cassette.density)}
-		assembler, isProvided := ioc.GetOptionalProvided[film.FilmAssembler](cassette.ctx)
-		if !isProvided {
-			return fault.Errorf("stage: a cassette needs a film assembler")
-		}
-		if cassette.picture, err = assembler.OpenPicture(cassette.ctx, cassette.pictureFile); err != nil {
-			return err
-		}
+	recording.navLock.Lock()
+	defer recording.navLock.Unlock()
+	if _, err := app.Evaluate(recorder); err != nil {
+		return fault.Wrap(err, "stage: installing the cassette recorder")
 	}
-	return cassette.picture.WriteFrame(film.Frame{Jpeg: shot, At: at})
+	raw, err := app.Evaluate(`() => window.moviefilmCassette.start()`)
+	if err != nil {
+		return fault.Wrap(err, "stage: capturing the initial cassette snapshot")
+	}
+	payload, _ := raw.(string)
+	var snapshot film.CassetteEvent
+	if err := json.Unmarshal([]byte(payload), &snapshot); err != nil {
+		return fault.Wrap(err, "stage: decoding the initial cassette snapshot")
+	}
+	recording.setCassetteActive(true)
+	recording.appendCassetteEvents(recording.currentTime(), []film.CassetteEvent{snapshot})
+	return nil
 }
 
-func (cassette *_Cassette) close() (*film.PictureFile, error) {
-	if cassette == nil || cassette.picture == nil {
+func (stage *Stage) captureNavigatedAppCassette(frame playwright.Frame, recording *_Recording) {
+	if !recording.isCassetteActive() {
+		return
+	}
+	_ = frame.WaitForLoadState(playwright.FrameWaitForLoadStateOptions{State: playwright.LoadStateLoad})
+	if !recording.isCassetteActive() {
+		return
+	}
+	recording.navLock.Lock()
+	defer recording.navLock.Unlock()
+	if !recording.isCassetteActive() {
+		return
+	}
+	alreadyInstalled, err := frame.Evaluate(`() => Boolean(window.moviefilmCassette)`)
+	if err != nil {
+		return
+	}
+	if installed, ok := alreadyInstalled.(bool); ok && installed {
+		return
+	}
+	recorder, err := buildCassetteRecorder()
+	if err != nil {
+		return
+	}
+	if _, err := frame.Evaluate(recorder); err != nil {
+		return
+	}
+	raw, err := frame.Evaluate(`() => window.moviefilmCassette.start()`)
+	if err != nil {
+		return
+	}
+	payload, _ := raw.(string)
+	var snapshot film.CassetteEvent
+	if err := json.Unmarshal([]byte(payload), &snapshot); err != nil {
+		return
+	}
+	recording.appendCassetteEvents(recording.currentTime(), []film.CassetteEvent{snapshot})
+}
+
+func (stage *Stage) flushAppCassette(recording *_Recording) {
+	app, err := stage.requireApp()
+	if err != nil {
+		return
+	}
+	raw, err := app.Evaluate(`() => window.moviefilmCassette ? window.moviefilmCassette.flush() : "[]"`)
+	if err != nil {
+		return
+	}
+	if payload, ok := raw.(string); ok {
+		stage.appendCassetteBatch(recording, payload)
+	}
+}
+
+func (stage *Stage) receiveCassetteBatch(payload string) {
+	recording := stage.recordingNow()
+	if recording == nil || !recording.isCassetteActive() {
+		return
+	}
+	stage.appendCassetteBatch(recording, payload)
+}
+
+func (stage *Stage) appendCassetteBatch(recording *_Recording, payload string) {
+	if payload == "" || payload == "[]" {
+		return
+	}
+	var batch []film.CassetteEvent
+	if err := json.Unmarshal([]byte(payload), &batch); err != nil {
+		return
+	}
+	recording.appendCassetteEvents(recording.currentTime(), batch)
+}
+
+func (stage *Stage) finishAppCassette(ctx context.Context, recording *_Recording) (*film.DomCassette, error) {
+	if recording == nil || !recording.isCassetteActive() {
 		return nil, nil
 	}
-	pictureFile := cassette.pictureFile
-	return &pictureFile, cassette.picture.Close()
-}
-
-func evenPixels(length float64) int {
-	pixels := int(math.Ceil(length))
-	return pixels + pixels%2
-}
-
-func (stage *Stage) shootBox(box _Box) ([]byte, error) {
-	answer, err := stage.devtools.Send("Page.captureScreenshot", map[string]any{
-		"format":  "jpeg",
-		"quality": filmedQuality,
-		"clip":    map[string]any{"x": box.X, "y": box.Y, "width": box.Width, "height": box.Height, "scale": 1},
+	recording.navWait.Wait()
+	if app, err := stage.requireApp(); err == nil {
+		if raw, evalErr := app.Evaluate(`() => window.moviefilmCassette ? window.moviefilmCassette.stop() : "[]"`); evalErr == nil {
+			if payload, ok := raw.(string); ok {
+				stage.appendCassetteBatch(recording, payload)
+			}
+		}
+	}
+	recording.setCassetteActive(false)
+	stage.assetWait.Wait()
+	events := recording.takeCassetteEvents()
+	if len(events) == 0 {
+		return nil, nil
+	}
+	slices.SortStableFunc(events, func(left film.CassetteEvent, right film.CassetteEvent) int {
+		if left.At < right.At {
+			return -1
+		}
+		if left.At > right.At {
+			return 1
+		}
+		return 0
 	})
-	if err != nil {
-		return nil, fault.Wrap(err, "stage: taking a cassette frame")
-	}
-	fields, _ := answer.(map[string]any)
-	written, _ := fields["data"].(string)
-	shot, err := base64.StdEncoding.DecodeString(written)
-	if err != nil || len(shot) == 0 {
-		return nil, fault.Wrapf(err, "stage: taking a cassette frame: the browser answered %d bytes", len(shot))
-	}
-	return shot, nil
+	assets := stage.resolveCassetteAssets(ctx, events)
+	return &film.DomCassette{Events: events, Assets: assets}, nil
 }
 
 type PlaybackScripts struct {

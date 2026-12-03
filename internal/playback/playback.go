@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -29,6 +30,9 @@ var playerPage string
 //go:embed page/player.ts
 var playerSource string
 
+//go:embed page/cassette.ts
+var cassetteSource string
+
 const (
 	titleMark  = "<!--TITLE-->"
 	filmMark   = "/*FILM*/"
@@ -36,18 +40,49 @@ const (
 	playerMark = "/*PLAYER*/"
 )
 
+var buildPlayer = sync.OnceValues(func() (string, error) {
+	built := api.Build(api.BuildOptions{
+		Stdin: &api.StdinOptions{
+			Contents:   playerSource,
+			Loader:     api.LoaderTS,
+			Sourcefile: "player.ts",
+		},
+		Bundle:   true,
+		Format:   api.FormatIIFE,
+		Platform: api.PlatformBrowser,
+		Target:   api.ES2022,
+		Write:    false,
+		Plugins: []api.Plugin{{
+			Name: "embedded-playback-page",
+			Setup: func(build api.PluginBuild) {
+				build.OnResolve(api.OnResolveOptions{Filter: `^\./cassette$`}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+					return api.OnResolveResult{Path: "cassette.ts", Namespace: "embedded"}, nil
+				})
+				build.OnLoad(api.OnLoadOptions{Filter: `^cassette\.ts$`, Namespace: "embedded"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
+					return api.OnLoadResult{Contents: &cassetteSource, Loader: api.LoaderTS}, nil
+				})
+			},
+		}},
+	})
+	if len(built.Errors) > 0 {
+		return "", fault.Errorf("playback: the player does not compile: %s", built.Errors[0].Text)
+	}
+	return strings.ReplaceAll(string(built.OutputFiles[0].Contents), "</script", `<\/script`), nil
+})
+
 type _Writer struct{}
 
 func NewWriter() film.PlaybackWriter { return _Writer{} }
 
 type _Film struct {
-	Width  int      `json:"width"`
-	Height int      `json:"height"`
-	Fps    int      `json:"fps"`
-	Length float64  `json:"length"`
-	Scenes []_Scene `json:"scenes"`
-	Clock  string   `json:"clock"`
-	Bundle string   `json:"bundle"`
+	Width  int                           `json:"width"`
+	Height int                           `json:"height"`
+	Fps    int                           `json:"fps"`
+	Length float64                       `json:"length"`
+	Assets map[string]film.CassetteAsset `json:"assets,omitzero"`
+	Scenes []_Scene                      `json:"scenes"`
+	Clock  string                        `json:"clock"`
+	Bundle string                        `json:"bundle"`
 }
 
 type _Scene struct {
@@ -55,7 +90,7 @@ type _Scene struct {
 	Starts   float64 `json:"starts"`
 	Length   float64 `json:"length"`
 	Tape     [][]any `json:"tape"`
-	Cassette *int    `json:"cassette"`
+	Cassette [][]any `json:"cassette,omitzero"`
 }
 
 func (_Writer) WritePlayback(ctx context.Context, playback film.Playback) error {
@@ -63,11 +98,11 @@ func (_Writer) WritePlayback(ctx context.Context, playback film.Playback) error 
 	if err != nil {
 		return err
 	}
-	transformed := api.Transform(playerSource, api.TransformOptions{Loader: api.LoaderTS, Target: api.ES2022})
-	if len(transformed.Errors) > 0 {
-		return fault.Errorf("playback: the player does not compile: %s", transformed.Errors[0].Text)
+	compiledPlayer, err := buildPlayer()
+	if err != nil {
+		return err
 	}
-	written, cassettes := describe(playback, scripts)
+	written := describe(playback, scripts)
 	described, err := json.Marshal(written, jsontext.EscapeForHTML(true))
 	if err != nil {
 		return fault.Wrap(err, "playback: describing the film")
@@ -85,8 +120,7 @@ func (_Writer) WritePlayback(ctx context.Context, playback film.Playback) error 
 		title:      html.EscapeString(playback.Title),
 		film:       string(described),
 		soundtrack: playback.Soundtrack,
-		cassettes:  cassettes,
-		player:     strings.ReplaceAll(string(transformed.Code), "</script", `<\/script`),
+		player:     compiledPlayer,
 	})
 	if err := fault.Coalesce(writeErr, page.Flush(), temporary.Close()); err != nil {
 		return fault.Wrap(err, "playback: writing the page")
@@ -97,16 +131,16 @@ func (_Writer) WritePlayback(ctx context.Context, playback film.Playback) error 
 	return fault.Wrap(os.Rename(temporary.Name(), playback.Output), "playback: placing the page")
 }
 
-func describe(playback film.Playback, scripts stage.PlaybackScripts) (_Film, []string) {
+func describe(playback film.Playback, scripts stage.PlaybackScripts) _Film {
 	written := _Film{
 		Width:  playback.Size.Width,
 		Height: playback.Size.Height,
 		Fps:    int(playback.FrameRate),
 		Length: milliseconds(playback.Length),
+		Assets: playback.Assets,
 		Clock:  scripts.Clock,
 		Bundle: scripts.Bundle,
 	}
-	var cassettes []string
 	for _, scene := range playback.Scenes {
 		described := _Scene{Id: scene.Id, Starts: milliseconds(scene.Starts), Length: milliseconds(scene.Length), Tape: [][]any{}}
 		for _, taped := range scene.Tape {
@@ -116,14 +150,18 @@ func describe(playback film.Playback, scripts stage.PlaybackScripts) (_Film, []s
 			}
 			described.Tape = append(described.Tape, []any{milliseconds(taped.At), taped.Call, arguments})
 		}
-		if scene.Cassette != nil {
-			number := len(cassettes)
-			described.Cassette = &number
-			cassettes = append(cassettes, scene.Cassette.Path)
+		if scene.Cassette != nil && len(scene.Cassette.Events) > 0 {
+			for _, event := range scene.Cassette.Events {
+				data := event.Data
+				if data == nil {
+					data = map[string]any{}
+				}
+				described.Cassette = append(described.Cassette, []any{milliseconds(event.At), event.Kind, data})
+			}
 		}
 		written.Scenes = append(written.Scenes, described)
 	}
-	return written, cassettes
+	return written
 }
 
 func milliseconds(length time.Duration) float64 {
@@ -134,7 +172,6 @@ type _Parts struct {
 	title      string
 	film       string
 	soundtrack string
-	cassettes  []string
 	player     string
 }
 
@@ -167,15 +204,7 @@ func writeText(page io.Writer, text string) error {
 }
 
 func writeMedia(page io.Writer, parts _Parts) error {
-	if err := writeBaked(page, `<script id="soundtrack" type="text/plain">`, parts.soundtrack); err != nil {
-		return err
-	}
-	for _, cassette := range parts.cassettes {
-		if err := writeBaked(page, `<script class="cassette" type="text/plain">`, cassette); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeBaked(page, `<script id="soundtrack" type="text/plain">`, parts.soundtrack)
 }
 
 func writeBaked(page io.Writer, opening string, path string) error {

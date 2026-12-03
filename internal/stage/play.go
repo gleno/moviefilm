@@ -55,10 +55,9 @@ func (stage *Stage) PlayScene(ctx context.Context, scenePlay film.ScenePlay, pic
 	}
 	recording := stage.startRecording()
 	recording.timeBy(nil)
-	recording.cassette = stage.loadCassette(ctx, scenePlay)
 	played, err := stage.playScene(ctx, scenePlay, picture)
+	cassette, cassetteErr := stage.finishAppCassette(ctx, recording)
 	stage.stopRecording()
-	cassette, cassetteErr := recording.cassette.close()
 	played.Tape = recording.takeCalls()
 	played.Cassette = cassette
 	return played, fault.Coalesce(err, cassetteErr)
@@ -108,7 +107,17 @@ func (stage *Stage) filmPerformanceWhileHeld(ctx context.Context, scenePlay film
 		case err != nil:
 			playErr = err
 		case moment.Kind == film.SceneSet:
-			camera, playErr = stage.startFilming(clock, picture, scenePlay.Scene.Transition, fast, maxLength, fail)
+			if recording := stage.recordingNow(); recording != nil && stage.hasBrowserLayer() {
+				if err := stage.startAppCassette(recording); err != nil {
+					playErr = err
+					break
+				}
+			}
+			cameraFast := fast
+			if picture == nil && !stage.hasBrowserLayer() {
+				cameraFast = true
+			}
+			camera, playErr = stage.startCamera(clock, picture, scenePlay.Scene.Transition, cameraFast, scenePlay.CaptureClosing, maxLength, fail)
 		default:
 			played.Note(moment, clock.started)
 		}

@@ -84,6 +84,7 @@ type Playback struct {
 	FrameRate  FrameRate
 	Length     time.Duration
 	Soundtrack string
+	Assets     map[string]CassetteAsset
 	Scenes     []PlaybackScene
 }
 
@@ -92,7 +93,7 @@ type PlaybackScene struct {
 	Starts   time.Duration
 	Length   time.Duration
 	Tape     []TapedCall
-	Cassette *PictureFile
+	Cassette *DomCassette
 }
 
 type Chunk struct {

@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	appName        = "moviefilm-app"
-	changedName    = "moviefilmChanged"
-	builtinPointer = "__builtin_pointer__"
-	blankPage      = `<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>`
+	appName          = "moviefilm-app"
+	changedName      = "moviefilmChanged"
+	cassettePushName = "__moviefilmCassettePush"
+	builtinPointer   = "__builtin_pointer__"
+	blankPage        = `<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>`
 )
 
 type _LayerState struct {
@@ -64,6 +65,9 @@ type Stage struct {
 	consoleLines  []string
 	consoleErrors []string
 	recording     *_Recording
+	assetLock     sync.Mutex
+	assetWait     sync.WaitGroup
+	assetCache    map[string]_CapturedResponse
 }
 
 func Open(ctx context.Context) (*Stage, error) {
@@ -249,12 +253,32 @@ func (stage *Stage) openPageAt(density float64) error {
 	}
 	stage.page.OnPageError(stage.notePageError)
 	stage.page.OnConsole(stage.noteConsoleLine)
+	stage.page.OnResponse(stage.noteResponse)
 	stage.page.OnFrameNavigated(func(frame playwright.Frame) {
 		stage.noteChanged()
 		if stage.areClocksHeld() {
 			go stage.holdNavigatedFrame(frame)
 		}
+		if frame.Name() == appName {
+			if recording := stage.recordingNow(); recording != nil && recording.isCassetteActive() {
+				recording.navWait.Add(1)
+				go func() {
+					defer recording.navWait.Done()
+					stage.captureNavigatedAppCassette(frame, recording)
+				}()
+			}
+		}
 	})
+	if err := stage.page.ExposeBinding(cassettePushName, func(_ *playwright.BindingSource, args ...any) any {
+		if len(args) > 0 {
+			if payload, ok := args[0].(string); ok {
+				stage.receiveCassetteBatch(payload)
+			}
+		}
+		return nil
+	}); err != nil {
+		return fault.Wrap(err, "stage: listening to cassette events")
+	}
 	return fault.Wrap(stage.page.ExposeBinding(changedName, func(*playwright.BindingSource, ...any) any {
 		stage.noteChanged()
 		return nil

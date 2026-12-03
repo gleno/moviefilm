@@ -427,8 +427,10 @@ moviefilm:
 }
 
 type _TapingPlayer struct {
-	hurriedTaped []bool
-	cassettes    []string
+	hurriedTaped   []bool
+	playedTaped    []bool
+	captureClosing []bool
+	pictures       []Picture
 }
 
 func (player *_TapingPlayer) HurryScene(_ context.Context, scenePlay ScenePlay) error {
@@ -436,11 +438,23 @@ func (player *_TapingPlayer) HurryScene(_ context.Context, scenePlay ScenePlay) 
 	return nil
 }
 
-func (player *_TapingPlayer) PlayScene(_ context.Context, scenePlay ScenePlay, _ Picture) (Played, error) {
-	player.cassettes = append(player.cassettes, scenePlay.CassettePath)
+func (player *_TapingPlayer) PlayScene(_ context.Context, scenePlay ScenePlay, picture Picture) (Played, error) {
+	player.playedTaped = append(player.playedTaped, scenePlay.Taped)
+	player.captureClosing = append(player.captureClosing, scenePlay.CaptureClosing)
+	player.pictures = append(player.pictures, picture)
 	played := Played{StretchStarts: map[int]time.Duration{0: 0}, Length: 1500 * time.Millisecond}
+	if scenePlay.CaptureClosing {
+		played.Closing = []byte("closing")
+	}
 	if scenePlay.Taped {
 		played.Tape = []TapedCall{{At: 0, Call: "clearLayers", Arguments: []any{[]any{}}}}
+		played.Cassette = &DomCassette{
+			Events: []CassetteEvent{{At: 0, Kind: "snapshot", Data: map[string]any{"scene": scenePlay.Scene.Id}}},
+			Assets: map[string]CassetteAsset{
+				"shared-font": {Mime: "font/woff2", Data: "AAAA"},
+				scenePlay.Scene.Id: {Mime: "image/png", Data: "BBBB"},
+			},
+		}
 	}
 	return played, nil
 }
@@ -467,13 +481,17 @@ moviefilm:
       layers: [{name: main, template: slide, args: {title: One}}]
       steps: [{say: "One."}]
     - id: two
+      transition: {kind: dissolve, duration: 300ms}
       layers: [{name: main, template: slide, args: {title: Two}}]
       steps: [{say: "Two."}]
+    - id: three
+      layers: [{name: main, template: slide, args: {title: Three}}]
+      steps: [{say: "Three."}]
 `
 
-func TestShootWithHtmlTapesEverySceneAndWritesPlaybackOnTheFilmTimeline(test *testing.T) {
+func TestShootWithHtmlIsHtmlOnlyCapturesClosingOnlyBeforeTransitionsAndDeduplicatesAssets(test *testing.T) {
 	ctx, loaded := loadFilmContext(test, twoSlideScenes, speech.Silent{})
-	assembler := &_StubAssembler{}
+	assembler := &_WritingAssembler{}
 	player := &_TapingPlayer{}
 	writer := &_KeptPlaybackWriter{}
 	ctx = ioc.WithProvided(ctx, ioc.As[FilmAssembler](assembler), ioc.As[ScenePlayer](player), ioc.As[PlaybackWriter](writer))
@@ -481,24 +499,46 @@ func TestShootWithHtmlTapesEverySceneAndWritesPlaybackOnTheFilmTimeline(test *te
 	if err != nil {
 		test.Fatal(err)
 	}
-	output := filepath.Join(loaded.Directory(), "custom.mp4")
-	if _, err := Shoot(ctx, plannedRange, ShootOptions{Output: output, Html: HtmlBeside(output)}); err != nil {
+	htmlPath := filepath.Join(loaded.Directory(), "custom.html")
+	if _, err := Shoot(ctx, plannedRange, ShootOptions{Html: htmlPath}); err != nil {
 		test.Fatal(err)
+	}
+	if len(assembler.openedPaths) != 0 {
+		test.Fatalf("HTML-only shoot opened %d picture files: %v", len(assembler.openedPaths), assembler.openedPaths)
+	}
+	if assembler.assembled.Output != "" {
+		test.Fatalf("HTML-only assembly.Output = %q, want empty", assembler.assembled.Output)
 	}
 	if len(writer.written) != 1 {
 		test.Fatalf("playbacks written = %d", len(writer.written))
 	}
 	playback := writer.written[0]
-	if playback.Output != filepath.Join(loaded.Directory(), "custom.html") || playback.Soundtrack == "" || playback.Soundtrack != assembler.assembled.Soundtrack {
+	if playback.Output != htmlPath || playback.Soundtrack == "" || playback.Soundtrack != assembler.assembled.Soundtrack {
 		test.Fatalf("playback output %q soundtrack %q assembled %q", playback.Output, playback.Soundtrack, assembler.assembled.Soundtrack)
 	}
-	if len(playback.Scenes) != 2 || playback.Scenes[0].Starts != 0 || playback.Scenes[1].Starts != 1500*time.Millisecond || playback.Length != 3*time.Second {
+	if len(playback.Scenes) != 3 || playback.Scenes[0].Starts != 0 || playback.Scenes[1].Starts != 1500*time.Millisecond || playback.Scenes[2].Starts != 3*time.Second || playback.Length != 4500*time.Millisecond {
 		test.Fatalf("playback timeline = %+v length %s", playback.Scenes, playback.Length)
 	}
+	wantClosing := []bool{true, false, false}
 	for index, scene := range playback.Scenes {
-		if len(scene.Tape) != 1 || !strings.HasPrefix(filepath.Base(player.cassettes[index]), "0") || filepath.Base(filepath.Dir(player.cassettes[index])) != "cassettes" {
-			test.Fatalf("scene %d tape %v cassette %q", index, scene.Tape, player.cassettes[index])
+		if player.pictures[index] != nil {
+			test.Fatalf("scene %d received non-nil Picture in HTML-only mode", index)
 		}
+		if !player.playedTaped[index] {
+			test.Fatalf("scene %d was not taped", index)
+		}
+		if player.captureClosing[index] != wantClosing[index] {
+			test.Fatalf("scene %d CaptureClosing = %v, want %v", index, player.captureClosing[index], wantClosing[index])
+		}
+		if len(scene.Tape) != 1 || scene.Cassette == nil || len(scene.Cassette.Events) != 1 {
+			test.Fatalf("scene %d tape=%v cassette=%+v", index, scene.Tape, scene.Cassette)
+		}
+		if len(scene.Cassette.Assets) != 0 {
+			test.Fatalf("scene %d cassette still holds per-scene assets %v", index, scene.Cassette.Assets)
+		}
+	}
+	if len(playback.Assets) != 4 || playback.Assets["shared-font"].Mime != "font/woff2" {
+		test.Fatalf("playback.Assets = %+v, want 4 deduplicated assets", playback.Assets)
 	}
 	if playback.Size.Width != 1280 || playback.FrameRate != 30 || playback.Title == "" {
 		test.Fatalf("playback header = %+v", playback)
@@ -522,7 +562,7 @@ func TestShootWithoutHtmlTapesNothing(test *testing.T) {
 		test.Fatalf("soundtrack = %q", assembler.assembled.Soundtrack)
 	}
 	for index, filmedScene := range filmedScenes {
-		if len(filmedScene.Played.Tape) != 0 || player.cassettes[index] != "" {
+		if len(filmedScene.Played.Tape) != 0 || filmedScene.Played.Cassette != nil || player.playedTaped[index] {
 			test.Fatalf("scene %d was taped", index)
 		}
 	}

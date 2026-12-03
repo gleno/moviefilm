@@ -495,8 +495,8 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	flags := flag.NewFlagSet("film", flag.ContinueOnError)
 	voicing.declare(flags, "live")
 	onlyFlag := flags.String("only", "", "range to film (e.g. a..b, ..10s, scene_id)")
-	outputFlag := flags.String("o", "", "output MP4 path")
-	htmlFlag := flags.Bool("html", false, "also write a self-contained HTML player beside the MP4")
+	outputFlag := flags.String("o", "", "output path (.mp4 or .html)")
+	htmlFlag := flags.Bool("html", false, "write a self-contained HTML player only (no MP4)")
 	draftFlag := flags.Bool("draft", false, "shorthand for --fps 15 --density 1 --voices=cached")
 	densityFlag := flags.Float64("density", 0, "override pixel density")
 	fpsFlag := flags.Int("fps", 0, "override frames per second")
@@ -518,6 +518,10 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	if visited["density"] && (math.IsNaN(*densityFlag) || math.IsInf(*densityFlag, 0) || *densityFlag <= 0) {
 		return fault.Errorf("invalid --density %g: expected a positive number", *densityFlag)
 	}
+	if *htmlFlag && *outputFlag != "" && !strings.EqualFold(filepath.Ext(*outputFlag), ".html") {
+		return fault.Errorf("--html writes HTML only; use a .html output path or omit -o (got %q)", *outputFlag)
+	}
+	htmlOnly := *htmlFlag || strings.EqualFold(filepath.Ext(*outputFlag), ".html")
 
 	fps := *fpsFlag
 	density := *densityFlag
@@ -558,7 +562,7 @@ func makeFilm(ctx context.Context, arguments []string) error {
 		return proxyFilm(ctx, studioUrl, studio.FilmRequest{
 			Only:    *onlyFlag,
 			Output:  outputPath,
-			Html:    *htmlFlag,
+			Html:    htmlOnly,
 			Fps:     fps,
 			Density: density,
 			Strict:  *strictFlag,
@@ -610,7 +614,13 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	output := *outputFlag
 	if output == "" {
 		if chosen != nil {
-			output = filepath.Join(loaded.Workshop(), "clips", sanitizeName(plannedRange.FromLabel)+"--"+sanitizeName(plannedRange.ToLabel)+".mp4")
+			ext := ".mp4"
+			if htmlOnly {
+				ext = ".html"
+			}
+			output = filepath.Join(loaded.Workshop(), "clips", sanitizeName(plannedRange.FromLabel)+"--"+sanitizeName(plannedRange.ToLabel)+ext)
+		} else if htmlOnly {
+			output = film.HtmlBeside(loaded.DefaultOutput())
 		} else {
 			output = loaded.DefaultOutput()
 		}
@@ -627,21 +637,16 @@ func makeFilm(ctx context.Context, arguments []string) error {
 	}
 	defer filmedBrowser.Close()
 
-	htmlOutput := ""
-	if *htmlFlag {
-		htmlOutput = film.HtmlBeside(output)
+	options := film.ShootOptions{Strict: *strictFlag}
+	if htmlOnly {
+		options.Html = output
+	} else {
+		options.Output = output
 	}
-	if _, err := film.Shoot(ioc.WithProvided(ctx, ioc.As[film.ScenePlayer](filmedBrowser)), plannedRange, film.ShootOptions{
-		Output: output,
-		Html:   htmlOutput,
-		Strict: *strictFlag,
-	}); err != nil {
+	if _, err := film.Shoot(ioc.WithProvided(ctx, ioc.As[film.ScenePlayer](filmedBrowser)), plannedRange, options); err != nil {
 		return fault.Coalesce(err, context.Cause(ctx))
 	}
 	log.Printf("wrote %s", output)
-	if htmlOutput != "" {
-		log.Printf("wrote %s", htmlOutput)
-	}
 	return nil
 }
 
@@ -675,7 +680,7 @@ func proxyFilm(ctx context.Context, studioUrl string, request studio.FilmRequest
 		return fault.Errorf("studio /film: response missing output path")
 	}
 	log.Printf("wrote %s", filmed.Path)
-	if filmed.Html != "" {
+	if filmed.Html != "" && filmed.Html != filmed.Path {
 		log.Printf("wrote %s", filmed.Html)
 	}
 	return nil

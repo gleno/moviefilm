@@ -38,10 +38,10 @@ type ScenePlay struct {
 	OpensOn       []byte
 	FromLive      bool
 	LiveTake      bool
-	NonCanonical  bool
-	Strict        bool
-	Taped         bool
-	CassettePath  string
+	NonCanonical   bool
+	Strict         bool
+	Taped          bool
+	CaptureClosing bool
 }
 
 type Position struct {
@@ -165,13 +165,29 @@ type Played struct {
 	Closing       []byte
 	Diagnostics   []Diagnostic
 	Tape          []TapedCall
-	Cassette      *PictureFile
+	Cassette      *DomCassette
 }
 
 type TapedCall struct {
 	At        time.Duration
 	Call      string
 	Arguments []any
+}
+
+type CassetteAsset struct {
+	Mime string `json:"mime"`
+	Data string `json:"data"`
+}
+
+type CassetteEvent struct {
+	At   time.Duration  `json:"-"`
+	Kind string         `json:"kind"`
+	Data map[string]any `json:"data,omitzero"`
+}
+
+type DomCassette struct {
+	Events []CassetteEvent          `json:"events"`
+	Assets map[string]CassetteAsset `json:"assets,omitzero"`
 }
 
 type ActionSound struct {

@@ -255,10 +255,19 @@ func (hands _Hands) Open(address string, ready *jaml.Expression) error {
 	if err != nil {
 		return err
 	}
+	if recording := hands.stage.recordingNow(); recording != nil && recording.isCassetteActive() {
+		hands.stage.flushAppCassette(recording)
+	}
 	if _, err := app.Goto(address); err != nil {
 		return fault.Wrapf(err, "stage: going to %s", address)
 	}
-	return hands.AwaitReady(ready)
+	if err := hands.AwaitReady(ready); err != nil {
+		return err
+	}
+	if recording := hands.stage.recordingNow(); recording != nil && recording.isCassetteActive() {
+		hands.stage.captureNavigatedAppCassette(app, recording)
+	}
+	return nil
 }
 
 func (hands _Hands) Rest(length time.Duration) error {

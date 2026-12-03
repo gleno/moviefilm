@@ -19,6 +19,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/mxschmitt/playwright-go"
 
 	"github.com/gleno/moviefilm/internal/film"
 	"github.com/gleno/moviefilm/internal/script"
@@ -31,25 +34,13 @@ func TestAScriptBecomesAFilmWithPictureSoundAndCaptions(test *testing.T) {
 	out := filepath.Join(test.TempDir(), "film.mp4")
 	captions := strings.TrimSuffix(out, ".mp4") + ".vtt"
 
-	err := run([]string{"film", "--rehearse", "--standalone", "--html", "-o", out, filepath.Join(example, "script.jaml")})
+	err := run([]string{"film", "--rehearse", "--standalone", "-o", out, filepath.Join(example, "script.jaml")})
 
 	if err != nil {
 		test.Fatal(err)
 	}
-	player, err := os.ReadFile(strings.TrimSuffix(out, ".mp4") + ".html")
-	if err != nil {
-		test.Fatal(err)
-	}
-	if cassettes := strings.Count(string(player), `<script class="cassette" type="text/plain">`); cassettes != 1 {
-		test.Errorf("the player holds %d cassettes, expected one for the demo scene", cassettes)
-	}
-	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `"mountLayer"`, `"placeApp"`, `"setCaption"`, `"liftCurtain"`, `"key"`, `"id":"outro"`} {
-		if !strings.Contains(string(player), expected) {
-			test.Errorf("the player misses %s", expected)
-		}
-	}
-	if strings.Contains(string(player), "localhost:47631") {
-		test.Errorf("the player still points at the filmed site")
+	if _, err := os.Stat(strings.TrimSuffix(out, ".mp4") + ".html"); err == nil {
+		test.Errorf("filming without --html unexpectedly wrote an HTML file")
 	}
 	probed, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "default=nw=1", out).CombinedOutput()
 	if err != nil {
@@ -73,6 +64,103 @@ func TestAScriptBecomesAFilmWithPictureSoundAndCaptions(test *testing.T) {
 	}
 	if strings.Contains(string(written), "<chime") || !strings.Contains(string(written), "\nAn overlay can point at what just happened.\n") {
 		test.Errorf("a sound mark reached the captions:\n%s", written)
+	}
+}
+
+func TestHtmlOnlyFilmWritesDomCassetteWithoutMp4AndRejectsMp4OutputWithHtmlFlag(test *testing.T) {
+	example := filepath.Join("..", "..", "examples", "hello")
+	scriptPath := filepath.Join(example, "script.jaml")
+	dir := test.TempDir()
+
+	if err := run([]string{"film", "--rehearse", "--standalone", "--html", "-o", filepath.Join(dir, "bad.mp4"), scriptPath}); err == nil || !strings.Contains(err.Error(), ".html") {
+		test.Fatalf("expected error for --html with .mp4 output, got %v", err)
+	}
+
+	outHtml := filepath.Join(dir, "demo.html")
+	if err := run([]string{"film", "--rehearse", "--standalone", "-o", outHtml, scriptPath}); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "demo.mp4")); err == nil {
+		test.Errorf("HTML-only mode unexpectedly wrote demo.mp4")
+	}
+	playerBytes, err := os.ReadFile(outHtml)
+	if err != nil {
+		test.Fatal(err)
+	}
+	player := string(playerBytes)
+	if strings.Contains(player, `class="cassette"`) {
+		test.Errorf("HTML player still contains obsolete video cassette tags")
+	}
+	for _, expected := range []string{`<script id="soundtrack" type="text/plain">`, `"mountLayer"`, `"placeApp"`, `"setCaption"`, `"liftCurtain"`, `"key"`, `"snapshot"`, `Hello, Borat!`, `"id":"outro"`} {
+		if !strings.Contains(player, expected) {
+			test.Errorf("the player misses %s", expected)
+		}
+	}
+	if strings.Contains(player, "localhost:47631") {
+		test.Errorf("the player still points at the filmed site")
+	}
+
+	// Open the generated HTML offline from file:// in Chromium and verify DOM cassette playback.
+	driver, err := playwright.Run(&playwright.RunOptions{Browsers: []string{"chromium"}, Verbose: false})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { driver.Stop() })
+	browser, err := driver.Chromium.Launch(playwright.BrowserTypeLaunchOptions{Headless: playwright.Bool(true)})
+	if err != nil {
+		test.Fatal(err)
+	}
+	test.Cleanup(func() { browser.Close() })
+	page, err := browser.NewPage(playwright.BrowserNewPageOptions{Viewport: &playwright.Size{Width: 1280, Height: 780}})
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := page.Context().SetOffline(true); err != nil {
+		test.Fatal(err)
+	}
+	var pageProblems []string
+	page.OnPageError(func(thrown error) { pageProblems = append(pageProblems, thrown.Error()) })
+	if _, err := page.Goto("file://" + outHtml); err != nil {
+		test.Fatal(err)
+	}
+	if _, err := page.WaitForFunction(`() => document.body.dataset.state === "paused"`, nil, playwright.PageWaitForFunctionOptions{Timeout: playwright.Float(15000)}); err != nil {
+		test.Fatalf("player did not settle at 0: %v", err)
+	}
+	// Seek into the end of the demo scene where "Hello, Borat!" and the callout overlay are both visible.
+	demoTime, err := page.Evaluate(`() => {
+		const f = JSON.parse(document.getElementById("film").textContent);
+		const demo = f.scenes.find(s => s.id === "demo");
+		return demo.starts + demo.length - 100;
+	}`)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if _, err := page.Evaluate(`(at) => window.moviefilmPlayer.seek(at).then(() => window.moviefilmPlayer.settled())`, demoTime); err != nil {
+		test.Fatal(err)
+	}
+	greeting, err := page.Evaluate(`() => {
+		const stageDoc = document.querySelector("#scaler iframe").contentDocument;
+		const appDoc = stageDoc.querySelector("#moviefilm-app iframe")?.contentDocument;
+		return {
+			hasVideo: stageDoc.querySelector("#moviefilm-app video") !== null,
+			nameValue: appDoc?.getElementById("name")?.value ?? "",
+			greeting: appDoc?.getElementById("greeting")?.textContent ?? "",
+		};
+	}`)
+	if err != nil {
+		test.Fatal(err)
+	}
+	seen := greeting.(map[string]any)
+	if seen["hasVideo"] != false || seen["nameValue"] != "Borat" || seen["greeting"] != "Hello, Borat!" {
+		test.Fatalf("offline DOM cassette state = %+v, want hasVideo=false nameValue=Borat greeting='Hello, Borat!'", seen)
+	}
+	// Seek backward to intro scene (0ms) and verify clean rewind.
+	if _, err := page.Evaluate(`() => window.moviefilmPlayer.seek(0).then(() => window.moviefilmPlayer.settled())`); err != nil {
+		test.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(pageProblems) > 0 {
+		test.Errorf("offline playback reported page errors: %v", pageProblems)
 	}
 }
 

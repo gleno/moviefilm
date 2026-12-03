@@ -685,14 +685,31 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 		return Filmed{}, fault.Errorf("cannot override density on a live take from here")
 	}
 
+	if request.Html && request.Output != "" && !strings.EqualFold(filepath.Ext(request.Output), ".html") {
+		if wasPlaying {
+			session.clock.resume()
+		}
+		return Filmed{}, fault.Errorf("--html writes HTML only; use a .html output path or omit output (got %q)", request.Output)
+	}
+	htmlOnly := request.Html || strings.EqualFold(filepath.Ext(request.Output), ".html")
+
 	output := request.Output
 	if output == "" {
 		if request.Only != "" {
 			fromLabel := sanitizeLabel(plannedRange.FromLabel)
 			toLabel := sanitizeLabel(plannedRange.ToLabel)
-			output = filepath.Join(loaded.Workshop(), "clips", fromLabel+"--"+toLabel+".mp4")
+			ext := ".mp4"
+			if htmlOnly {
+				ext = ".html"
+			}
+			output = filepath.Join(loaded.Workshop(), "clips", fromLabel+"--"+toLabel+ext)
 		} else if session.opening.OutputPath != "" {
 			output = session.opening.OutputPath
+			if htmlOnly {
+				output = film.HtmlBeside(output)
+			}
+		} else if htmlOnly {
+			output = film.HtmlBeside(loaded.DefaultOutput())
 		} else {
 			output = loaded.DefaultOutput()
 		}
@@ -763,22 +780,31 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 		}
 	}
 	htmlOutput := ""
-	if request.Html {
-		htmlOutput = film.HtmlBeside(output)
+	if htmlOnly {
+		htmlOutput = output
 	}
 	for _, hurry := range plannedRange.HurryScenes {
-		hurry.Taped = request.Html
+		hurry.Taped = htmlOnly
 		if hurryErr := session.stage.HurryScene(filmCtx, hurry); hurryErr != nil {
 			return Filmed{}, fault.Wrapf(hurryErr, "moviefilm.scenes[%d]", hurry.SceneIndex)
 		}
 	}
-	for _, plannedScene := range plannedRange.Scenes {
+	for index, plannedScene := range plannedRange.Scenes {
 		prepared, canonical := prepareSceneForFilm(plannedScene, before, request, show.loaded.Moviefilm, loaded.Moviefilm, isLiveTake)
-		prepared.ScenePlay.Taped = request.Html
-		if canonical {
-			delete(session.filmedScenes, plannedScene.SceneIndex)
+		var filmedScene film.FilmedScene
+		var filmErr error
+		if htmlOnly {
+			prepared.ScenePlay.Taped = true
+			if index+1 < len(plannedRange.Scenes) {
+				prepared.ScenePlay.CaptureClosing = film.NeedsClosingBefore(plannedRange.Scenes[index+1].ScenePlay)
+			}
+			filmedScene, filmErr = film.TapeScene(filmCtx, plannedScene.SceneIndex, prepared)
+		} else {
+			if canonical {
+				delete(session.filmedScenes, plannedScene.SceneIndex)
+			}
+			filmedScene, filmErr = film.FilmScene(filmCtx, plannedScene.SceneIndex, prepared)
 		}
-		filmedScene, filmErr := film.FilmScene(filmCtx, plannedScene.SceneIndex, prepared)
 		if filmErr != nil {
 			return Filmed{}, filmErr
 		}
@@ -789,13 +815,17 @@ func (session *_Session) filmRange(ctx context.Context, request FilmRequest) (fi
 			reachedPosition = plannedScene.ScenePlay.End()
 		}
 		filmedScenes = append(filmedScenes, filmedScene)
-		if canonical {
+		if canonical && !htmlOnly {
 			session.filmedScenes[plannedScene.SceneIndex] = filmedScene
 		}
 		before = filmedScene
 	}
 
-	if assembleErr := film.AssembleFilmAndPlaybackTo(filmCtx, film.Outputs{Film: output, Html: htmlOutput}, filmedScenes); assembleErr != nil {
+	outputs := film.Outputs{Film: output}
+	if htmlOnly {
+		outputs = film.Outputs{Html: htmlOutput}
+	}
+	if assembleErr := film.AssembleFilmAndPlaybackTo(filmCtx, outputs, filmedScenes); assembleErr != nil {
 		return Filmed{}, assembleErr
 	}
 

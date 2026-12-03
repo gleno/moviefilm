@@ -605,3 +605,36 @@ func TestAnAssembledFilmAlsoLeavesItsSoundtrackAloneWhenAsked(test *testing.T) {
 		test.Errorf("the soundtrack of a two second film plays for %.2f seconds", length)
 	}
 }
+
+func TestAudioOnlyAssemblyWritesSoundtrackWithoutVideoChunks(test *testing.T) {
+	directory := test.TempDir()
+	soundtrack := filepath.Join(directory, "playback", "soundtrack.m4a")
+
+	err := NewFilmAssembler().AssembleFilm(test.Context(), film.Assembly{
+		Soundtrack: soundtrack,
+		Chunks: []film.Chunk{
+			{Length: 2 * time.Second, PlacedCues: []film.PlacedCue{{Cue: film.Cue{Clip: makeTone(500 * time.Millisecond), Volume: 1}, At: time.Second}}},
+			{Length: time.Second},
+		},
+	})
+	if err != nil {
+		test.Fatal(err)
+	}
+	probed := runTool(test, "ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name", "-of", "default=nw=1", soundtrack)
+	if strings.Contains(probed, "codec_type=video") || !strings.Contains(probed, "codec_name=aac") {
+		test.Errorf("expected only an aac stream in\n%s", probed)
+	}
+	length, _ := strconv.ParseFloat(regexp.MustCompile(`duration=([0-9.]+)`).FindStringSubmatch(probed)[1], 64)
+	if length < 2.9 || length > 3.15 {
+		test.Errorf("the audio-only soundtrack of a three second film plays for %.2f seconds", length)
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		test.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".mp4") {
+			test.Errorf("unexpected mp4 written: %s", entry.Name())
+		}
+	}
+}

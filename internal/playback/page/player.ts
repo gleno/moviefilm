@@ -1,15 +1,28 @@
+import { CassettePlayer, type CassetteAsset } from "./cassette";
+
 type Taped = [number, string, unknown[]];
-type Scene = { id: string; starts: number; length: number; tape: Taped[]; cassette: number | null };
-type Film = { width: number; height: number; fps: number; length: number; scenes: Scene[]; clock: string; bundle: string };
-type TapedEvent = { at: number; scene: number; call: string; args: unknown[] };
+type TapedCassette = [number, string, Record<string, unknown>];
+type Scene = { id: string; starts: number; length: number; tape: Taped[]; cassette?: TapedCassette[] };
+type Film = {
+  width: number;
+  height: number;
+  fps: number;
+  length: number;
+  assets?: Record<string, CassetteAsset>;
+  scenes: Scene[];
+  clock: string;
+  bundle: string;
+};
+type TimelineEvent =
+  | { at: number; order: number; scene: number; channel: "stage"; call: string; args: unknown[] }
+  | { at: number; order: number; scene: number; channel: "cassette"; kind: string; data: Record<string, unknown> };
 type PageClock = { hold(): void; step(by: number): void };
 type StageWindow = Window & { moviefilm: Record<string, (...given: unknown[]) => unknown>; moviefilmClock: PageClock };
-type Stage = { frame: HTMLIFrameElement; view: StageWindow; cassettes: Map<number, HTMLVideoElement>; seated: { video: HTMLVideoElement; scene: number } | null };
+type Stage = { frame: HTMLIFrameElement; view: StageWindow; cassette: CassettePlayer };
 
-const blankStage = `<!doctype html><html><head><meta charset="utf-8"><style>#moviefilm-app video { display: block; width: 100%; height: 100%; object-fit: fill; background: #fff }</style></head><body></body></html>`;
+const blankStage = `<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>`;
 const coarseStep = 250;
 const seekJump = 5000;
-const cassetteDriftAllowed = 0.12;
 const seatingCalls = new Set(["placeApp", "resetApp"]);
 
 function find<Found extends HTMLElement>(id: string): Found {
@@ -25,10 +38,43 @@ function blobOf(element: Element, type: string): string {
 
 const film = JSON.parse(find("film").textContent ?? "{}") as Film;
 const frameLength = 1000 / film.fps;
-const events: TapedEvent[] = film.scenes.flatMap((scene, index) =>
-  scene.tape.map(([at, call, args]) => ({ at: scene.starts + Math.min(at, scene.length), scene: index, call, args })),
-);
-const cassetteAddresses = Array.from(document.querySelectorAll("script.cassette")).map((element) => blobOf(element, "video/mp4"));
+const events: TimelineEvent[] = (() => {
+  const merged: TimelineEvent[] = [];
+  let seq = 0;
+  film.scenes.forEach((scene, index) => {
+    for (const [at, call, args] of scene.tape) {
+      merged.push({
+        at: scene.starts + Math.min(at, scene.length),
+        order: seq++,
+        scene: index,
+        channel: "stage",
+        call,
+        args,
+      });
+    }
+    if (scene.cassette) {
+      for (const [at, kind, data] of scene.cassette) {
+        merged.push({
+          at: scene.starts + Math.min(at, scene.length),
+          order: seq++,
+          scene: index,
+          channel: "cassette",
+          kind,
+          data,
+        });
+      }
+    }
+  });
+  merged.sort((left, right) => {
+    if (left.at !== right.at) return left.at - right.at;
+    if (left.scene !== right.scene) return left.scene - right.scene;
+    // At the exact same timestamp in a scene, run stage calls (e.g. placeApp) before cassette events (e.g. snapshot).
+    if (left.channel !== right.channel) return left.channel === "stage" ? -1 : 1;
+    return left.order - right.order;
+  });
+  return merged;
+})();
+
 const sound = new Audio(blobOf(find("soundtrack"), "audio/mp4"));
 sound.preload = "auto";
 
@@ -110,16 +156,7 @@ function buildStage(): Promise<Stage> {
           view.document.body.append(script);
           if (code === film.clock) view.moviefilmClock.hold();
         }
-        const cassettes = new Map<number, HTMLVideoElement>();
-        cassetteAddresses.forEach((address, index) => {
-          const video = view.document.createElement("video");
-          video.muted = true;
-          video.playsInline = true;
-          video.preload = "auto";
-          video.src = address;
-          cassettes.set(index, video);
-        });
-        resolve({ frame, view, cassettes, seated: null });
+        resolve({ frame, view, cassette: new CassettePlayer(film.assets) });
       },
       { once: true },
     );
@@ -128,43 +165,44 @@ function buildStage(): Promise<Stage> {
   });
 }
 
-function seatCassette(built: Stage, sceneIndex: number) {
-  const cassette = film.scenes[sceneIndex].cassette;
-  const video = cassette === null ? undefined : built.cassettes.get(cassette);
-  const appLayer = built.view.document.getElementById("moviefilm-app");
-  if (!video || !appLayer) {
-    built.seated = null;
+async function apply(built: Stage, event: TimelineEvent, minCassetteScene: number) {
+  if (event.channel === "cassette") {
+    if (event.scene < minCassetteScene) return;
+    if (built.cassette.scene() !== event.scene) {
+      built.cassette.seat(built.view.document, event.scene);
+    }
+    built.cassette.apply(event.kind, event.data);
     return;
   }
-  video.pause();
-  appLayer.replaceChildren(video);
-  built.seated = { video, scene: sceneIndex };
-}
-
-async function apply(built: Stage, event: TapedEvent) {
   if (event.call === "key") {
     built.view.dispatchEvent(new Event("moviefilm:key"));
     return;
   }
   try {
     const answer = built.view.moviefilm[event.call](...event.args);
-    if (seatingCalls.has(event.call)) seatCassette(built, event.scene);
+    if (seatingCalls.has(event.call) && event.scene >= minCassetteScene && film.scenes[event.scene]?.cassette) {
+      built.cassette.seat(built.view.document, event.scene);
+    } else if (event.call === "hideApp") {
+      built.cassette.reset();
+    }
     if (answer && typeof (answer as PromiseLike<unknown>).then === "function") await settle(built, answer as PromiseLike<unknown>);
   } catch (thrown) {
     console.error(thrown);
   }
 }
 
-async function advanceTo(built: Stage, target: number, longestStep: number) {
+async function advanceTo(built: Stage, target: number, longestStep: number, minCassetteScene = 0) {
   for (;;) {
     while (cursor < events.length && events[cursor].at <= position) {
-      await apply(built, events[cursor]);
+      await apply(built, events[cursor], minCassetteScene);
       cursor++;
     }
     if (position >= target) return;
     const nextEvent = cursor < events.length ? events[cursor].at : Infinity;
     const upTo = Math.min(target, position + longestStep, nextEvent);
-    built.view.moviefilmClock.step(upTo - position);
+    const delta = upTo - position;
+    built.view.moviefilmClock.step(delta);
+    built.cassette.stepAnimations(delta);
     position = upTo;
   }
 }
@@ -174,22 +212,6 @@ function sceneAt(time: number): number {
     if (time >= film.scenes[index].starts) return index;
   }
   return 0;
-}
-
-function syncCassette() {
-  const seated = stage?.seated;
-  if (!seated) return;
-  const video = seated.video;
-  const longest = Number.isFinite(video.duration) ? Math.max(video.duration - 0.001, 0) : Infinity;
-  const wanted = Math.min(Math.max((position - film.scenes[seated.scene].starts) / 1000, 0), longest);
-  const drift = Math.abs(video.currentTime - wanted);
-  if (playing && wanted < longest) {
-    if (drift > cassetteDriftAllowed) video.currentTime = wanted;
-    if (video.paused) video.play().catch(() => {});
-    return;
-  }
-  if (!video.paused) video.pause();
-  if (drift > 0.005) video.currentTime = wanted;
 }
 
 function clockText(time: number): string {
@@ -225,11 +247,12 @@ async function moveTo(time: number) {
     position = 0;
     cursor = 0;
   }
-  await advanceTo(stage, Math.min(film.scenes[sceneAt(target)]?.starts ?? 0, target), coarseStep);
-  await advanceTo(stage, target, frameLength);
+  const targetScene = sceneAt(target);
+  const sceneStart = Math.min(film.scenes[targetScene]?.starts ?? 0, target);
+  await advanceTo(stage, sceneStart, coarseStep, targetScene);
+  await advanceTo(stage, target, frameLength, targetScene);
   if (leaving && leaving !== stage) leaving.frame.remove();
   if (!silent) sound.currentTime = target / 1000;
-  syncCassette();
   veil.hidden = true;
   showProgress();
 }
@@ -275,7 +298,6 @@ function pause() {
   if (!playing) return;
   playing = false;
   sound.pause();
-  syncCassette();
   showProgress();
 }
 
@@ -291,13 +313,12 @@ async function turn() {
   turning = true;
   const ended = masterEnded();
   const target = ended ? film.length : masterTime();
-  if (target > position) await advanceTo(stage, target, Infinity);
+  if (target > position) await advanceTo(stage, target, Infinity, 0);
   turning = false;
   if (ended || position >= film.length) {
     playing = false;
     sound.pause();
   }
-  syncCassette();
   showProgress();
   if (playing) requestAnimationFrame(turn);
 }

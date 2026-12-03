@@ -28,14 +28,28 @@ func (_Ffmpeg) AssembleFilm(ctx context.Context, assembly film.Assembly) error {
 	if err != nil {
 		return err
 	}
+	if assembly.Output == "" && assembly.Soundtrack == "" {
+		return fault.Errorf("ffmpeg: assembling film: no output or soundtrack path")
+	}
 	mixed := filepath.Join(workshop, "soundtrack.wav")
 	if err := soundtrack.mix(ctx, layers, mixed); err != nil {
 		return err
+	}
+	if assembly.Output == "" {
+		return encodeSoundtrack(ctx, mixed, assembly.Soundtrack)
 	}
 	if err := joinPictures(ctx, assembly, _JoinPaths{workshop: workshop, soundtrack: mixed}); err != nil {
 		return err
 	}
 	return copySoundtrack(ctx, assembly)
+}
+
+func encodeSoundtrack(ctx context.Context, mixed string, destination string) error {
+	if err := makeDirectoryFor(destination); err != nil {
+		return err
+	}
+	return run(ctx, "-i", mixed, "-vn", "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2",
+		"-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact", "-movflags", "+faststart", destination)
 }
 
 func copySoundtrack(ctx context.Context, assembly film.Assembly) error {
